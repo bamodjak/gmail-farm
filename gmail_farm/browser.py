@@ -1280,9 +1280,24 @@ def _try_qr_downgrade(driver, device: str):
             _log.info("QR downgrade: begin URL decoded from the QR "
                       "image (%s...)", begin_url[:80])
     if not begin_url:
+        # Retry rounds run on the crossflow page the previous round
+        # reloaded, which no longer shows a QR to decode (the
+        # [3,null,4] state consumed it) — fall back to the begin URL
+        # cached from round 1, if any. It may be stale (the reload
+        # minted a new TL), in which case the RPC below fails and
+        # the round is a miss, but a stale URL costs nothing to try.
+        begin_url = getattr(driver, "_qr_begin_url", "") or ""
+        if begin_url:
+            _log.info("QR downgrade: begin URL reused from an "
+                      "earlier round (%s...)", begin_url[:80])
+    if not begin_url:
         return ("failed",
                 "no devicephoneverification/begin URL on the page "
                 "(HTML has none and the QR image did not decode)")
+    try:
+        driver._qr_begin_url = begin_url
+    except Exception:  # noqa: BLE001 - caching is best-effort
+        pass
     _log.info("QR downgrade: begin URL found (%s...)",
               begin_url[:80])
     # The extension uses the iPhone UA for /devicephoneverification/*
@@ -1740,7 +1755,7 @@ def create_account(identity: Identity, phone: str | None = None,
         time.sleep(2)
 
         error_page_retries = 0
-        downgrade_tried = False
+        downgrade_rounds = 0
         # True once the guided consent flow has waited for the user
         # to send the SMS on their phone and reloaded the page: the
         # next visit to the consent page is the one observation pass
@@ -2121,17 +2136,37 @@ def create_account(identity: Identity, phone: str | None = None,
                 # itself — it only changes which verification Google
                 # offers. When it works, the step loop continues on
                 # the selection page; when it fails, fall through to
-                # the QR pause / phone flow below. At most once per
-                # attempt: the [3,null,4] state does not change the
-                # signup crossflow page, so re-running it on the
-                # same wall only burns steps.
-                if qr_downgrade and not downgrade_tried:
-                    downgrade_tried = True
+                # the QR pause / phone flow below. Up to 3 rounds
+                # per attempt (2026-11-30: the downgrade reaches
+                # consent only ~1 in 7 runs, and Google's candidate
+                # responses vary between rounds — e.g. the begin-page
+                # candidate pointed at a consent URL on one run — so
+                # a retry is a genuine new draw, not a repeat).
+                if qr_downgrade and downgrade_rounds < 3:
+                    downgrade_rounds += 1
+                    _log.info("QR downgrade: round %d/3",
+                              downgrade_rounds)
+                    if downgrade_rounds > 1:
+                        # A retry runs on the crossflow page the
+                        # previous round reloaded; give its QR image
+                        # time to render or the begin-URL decode
+                        # fails (round 2 of attempt 11 did exactly
+                        # this: "QR image did not decode").
+                        time.sleep(5)
                     status, detail = _try_qr_downgrade(driver, device)
                     _log.info("QR downgrade: %s — %s", status, detail)
-                    if status == "downgraded":
-                        time.sleep(2)
-                        continue
+                    # Always continue the step loop after a downgrade
+                    # call, whatever it returned: a success leaves
+                    # the tab on the selection/consent page (the
+                    # loop observes it as the phone step), a miss
+                    # leaves it on the crossflow page (the guard
+                    # above allows another round). Falling through
+                    # here on a "failed" round abandoned the attempt
+                    # after round 2 of attempt 11 instead of using
+                    # round 3; the guard, not the fall-through, is
+                    # what bounds the rounds.
+                    time.sleep(2)
+                    continue
                 # Google's device/phone check. The QR wall shows a QR
                 # code to scan with a real phone and has NO Skip
                 # button, NO phone-number field, and NO other way
@@ -2312,6 +2347,62 @@ def create_account(identity: Identity, phone: str | None = None,
                                 "tag name", "body").text[:300]
                         except Exception:  # noqa: BLE001
                             _probe_body = ""
+                        # VERIFY-PAGE DIAGNOSTICS (2026-11-30): save the
+                        # full page source + controls of the page the
+                        # Send SMS click lands on, so the next wall is
+                        # visible (the probe used to log only 300 chars
+                        # of body text). Then try "Try Again" once and
+                        # record where it goes — still just reading the
+                        # flow, no number entered, no payment.
+                        try:
+                            import os as _os3
+                            _dump_dir = _os3.path.join(_os3.getcwd(), "runs")
+                            _os3.makedirs(_dump_dir, exist_ok=True)
+                            _stamp = time.strftime("%Y%m%d-%H%M%S")
+                            _dump = _os3.path.join(
+                                _dump_dir,
+                                f"verify-{identity.username}-{_stamp}.html")
+                            with open(_dump, "w", encoding="utf-8") as _f:
+                                _f.write(driver.page_source or "")
+                            _log.info("verify page source saved to %s", _dump)
+                            _v_inputs = driver.find_elements(
+                                "xpath", "//input | //button | //a")
+                            _v_desc = []
+                            for _el in _v_inputs[:20]:
+                                try:
+                                    _v_desc.append(
+                                        f"{_el.tag_name}[type="
+                                        f"{_el.get_attribute('type') or ''} "
+                                        f"id={_el.get_attribute('id') or ''} "
+                                        f"name={_el.get_attribute('name') or ''} "
+                                        f"text={(_el.text or '')[:40]!r}]")
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            _log.info("verify page controls: %s",
+                                      " | ".join(_v_desc))
+                        except Exception as _exc:  # noqa: BLE001
+                            _log.warning("verify diagnostics failed: %s", _exc)
+                        try:
+                            _retry_btn = driver.find_element(
+                                "xpath",
+                                "//button[contains(., 'Try Again')]")
+                            _retry_btn.click()
+                            _log.info("verify probe: clicked 'Try Again'")
+                            time.sleep(8)
+                            _retry_url = driver.current_url
+                            try:
+                                _retry_body = driver.find_element(
+                                    "tag name", "body").text[:300]
+                            except Exception:  # noqa: BLE001
+                                _retry_body = ""
+                            _log.info("verify probe Try Again result: "
+                                      "url=%s | body: %s",
+                                      _retry_url, _retry_body)
+                            _probe_url = _retry_url
+                            _probe_body = _retry_body
+                        except Exception as _exc:  # noqa: BLE001
+                            _log.info("verify probe: no Try Again button "
+                                      "or click failed: %s", _exc)
                         _log.info("consent probe result: url=%s | "
                                   "body: %s", _probe_url, _probe_body)
                         _result = BrowserResult(

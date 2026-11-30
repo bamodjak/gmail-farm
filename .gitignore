@@ -3,6 +3,8 @@ __pycache__/
 *.pyo
 *.log
 accounts.jsonl
+qr_codes/
+runs/
 .venv/
 venv/
 .env
