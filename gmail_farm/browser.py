@@ -809,6 +809,48 @@ def _smart_find_visible(driver, selectors, timeout=5):
     return None
 
 
+def _find_visible_robust(driver, selectors, timeout=20, poll=0.25):
+    """Robust visible-field find (Antigravity pattern, adapted live
+    2026-12-01 from its mock-signup helper). Tries EVERY selector on
+    each poll tick instead of waiting the full timeout per selector,
+    so a late-rendered field is found as soon as ANY locator matches.
+    Catches NoSuchElement/Stale per locator so a missing primary
+    falls through immediately. Returns the first visible+enabled
+    element, or None after ``timeout``. This replaces the old
+    3x-retry loop for the username step, which died with
+    'username field not found' (attempt 16, Dec 1 12:43 run) when the
+    field rendered late and each locator burned a full 5s wait."""
+    from selenium.common.exceptions import (
+        NoSuchElementException, StaleElementReferenceException)
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    by_map = {"id": By.ID, "xpath": By.XPATH,
+              "name": By.NAME, "css": By.CSS_SELECTOR}
+    mapped = [(by_map[by], value) for by, value in selectors]
+    deadline = time.monotonic() + timeout
+
+    def _predicate(drv):
+        for by, value in mapped:
+            try:
+                el = drv.find_element(by, value)
+            except (NoSuchElementException,
+                    StaleElementReferenceException):
+                continue
+            try:
+                if el.is_displayed() and el.is_enabled():
+                    return el
+            except StaleElementReferenceException:
+                continue
+        return False
+
+    try:
+        return WebDriverWait(driver, timeout,
+                             poll_frequency=poll).until(_predicate)
+    except Exception:  # noqa: BLE001 - timeout or driver error
+        return None
+
+
 def _fill_field_smart(driver, element, value):
     """Fill a field with fallbacks: send_keys, then JS value + input/
     change events, then ActionChains click + type."""
@@ -1971,22 +2013,22 @@ def create_account(identity: Identity, phone: str | None = None,
 
             # --- username step ---
             if step == "username":
-                # The username field sometimes renders a few seconds
-                # after the URL changes (slow proxy); retry the find
-                # instead of failing the attempt on first miss
-                # (Luke Green 2026-11-23: field not found, attempt
-                # dead 11s into the step).
-                username = None
-                for _try in range(3):
-                    username = _smart_find_visible(
-                        driver, [("id", "username"),
-                                 ("xpath",
-                                  "//input[@name='Username']")])
-                    if username is not None:
-                        break
-                    _log.warning("username field not found, retrying "
-                                 "find (%d/3)", _try + 1)
-                    time.sleep(5)
+                # Robust find (Antigravity pattern, 2026-12-01): try
+                # every locator on each poll tick for up to 20s, so a
+                # late-rendered field is found as soon as ANY matches.
+                # Replaces the old 3x loop (5s sleep between tries)
+                # that died with 'username field not found' (attempt
+                # 16, Dec 1 12:43 run) when the field rendered late.
+                username = _find_visible_robust(
+                    driver, [("id", "username"),
+                             ("name", "Username"),
+                             ("css", "input[name='Username']"),
+                             ("css", "input[autocomplete='username']"),
+                             ("xpath",
+                              "//input[contains(@aria-label, 'username')"
+                              " or contains(@aria-label, 'Username')]"),
+                             ("css", "input[type='text']")],
+                    timeout=20)
                 if username is None:
                     return BrowserResult(
                         "blocked", identity.email,
