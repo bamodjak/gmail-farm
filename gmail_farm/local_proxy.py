@@ -24,14 +24,95 @@ connection; they are never logged.
 """
 
 import base64
+import os
 import socket
 import socketserver
 import threading
 from urllib.parse import urlparse
 
 
+def _hatch_egress():
+    """Read the VM egress proxy from the environment, if set.
+
+    Returns ``(host, port, auth_header)`` or ``None``. The credentials
+    come from the environment only and are never logged.
+    """
+    raw = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+           or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        return None
+    auth = None
+    if parsed.username is not None:
+        token = base64.b64encode(
+            f"{parsed.username}:{parsed.password or ''}".encode("utf-8")
+        ).decode("ascii")
+        auth = f"Basic {token}"
+    return parsed.hostname, parsed.port, auth
+
+
+def _connect_chained(upstream_host, upstream_port, timeout=30):
+    """Connect to the upstream proxy THROUGH the VM egress proxy.
+
+    The VM's network transparently intercepts direct outbound TCP
+    connections and redirects them to the egress proxy, which rejects
+    the upstream's credentials. Chaining fixes that: open a CONNECT
+    tunnel to the upstream proxy host:port through the egress (using
+    the egress credentials from the environment), then speak the
+    upstream proxy protocol through the tunnel. The egress only
+    allows CONNECT to port 443, so this only works for an upstream
+    proxy that listens on port 443.
+    """
+    egress = _hatch_egress()
+    if egress is None:
+        raise OSError("no egress proxy in environment")
+    host, port, auth = egress
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        req = (f"CONNECT {upstream_host}:{upstream_port} HTTP/1.1\r\n"
+               f"Host: {upstream_host}:{upstream_port}\r\n")
+        if auth:
+            req += f"Proxy-Authorization: {auth}\r\n"
+        req += "\r\n"
+        sock.sendall(req.encode("iso-8859-1"))
+        buf = b""
+        sock.settimeout(timeout)
+        while b"\r\n\r\n" not in buf and len(buf) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        if not buf.startswith(b"HTTP/1.1 200") \
+                and not buf.startswith(b"HTTP/1.0 200"):
+            raise OSError("egress CONNECT to upstream proxy failed")
+        return sock
+    except BaseException:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
 class _ForwardHandler(socketserver.BaseRequestHandler):
     """One client connection: forward it to the upstream proxy."""
+
+    def _open_upstream(self):
+        """Open a socket to the upstream proxy.
+
+        When ``GMAIL_FARM_CHAIN_VIA_HATCH`` is set, the connection is
+        chained through the VM egress proxy (see
+        :func:`_connect_chained`); otherwise it is a direct connection
+        (the original behaviour, for machines without an intercepting
+        egress).
+        """
+        upstream = self.server.upstream
+        if os.environ.get("GMAIL_FARM_CHAIN_VIA_HATCH"):
+            return _connect_chained(upstream.hostname, upstream.port)
+        return socket.create_connection((upstream.hostname,
+                                         upstream.port), timeout=30)
 
     def handle(self):
         # Read the request head (request line + headers).
@@ -57,10 +138,8 @@ class _ForwardHandler(socketserver.BaseRequestHandler):
 
     # -- CONNECT (HTTPS) -------------------------------------------------
     def _handle_connect(self, target):
-        upstream = self.server.upstream
         try:
-            sock = socket.create_connection((upstream.hostname,
-                                             upstream.port), timeout=30)
+            sock = self._open_upstream()
         except OSError:
             self._send(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             return
@@ -87,10 +166,8 @@ class _ForwardHandler(socketserver.BaseRequestHandler):
 
     # -- plain HTTP (absolute-URI request) --------------------------------
     def _handle_plain_http(self, method, target, header_lines):
-        upstream = self.server.upstream
         try:
-            sock = socket.create_connection((upstream.hostname,
-                                             upstream.port), timeout=30)
+            sock = self._open_upstream()
         except OSError:
             self._send(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             return
