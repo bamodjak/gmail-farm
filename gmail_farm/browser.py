@@ -1761,6 +1761,9 @@ def create_account(identity: Identity, phone: str | None = None,
         # next visit to the consent page is the one observation pass
         # — if it has not advanced, the attempt ends as 'consent'.
         consent_waited = False
+        # True once the SMS gateway has been tried for this attempt
+        # (one attempt only; a failure falls back to stop-at-consent).
+        gateway_tried = False
         last_step = ""
         same_step_count = 0
         for _step in range(8):
@@ -2237,6 +2240,56 @@ def create_account(identity: Identity, phone: str | None = None,
                                   " | ".join(_desc))
                     except Exception as _exc:  # noqa: BLE001 - best-effort
                         _log.warning("consent diagnostics failed: %s", _exc)
+                # SMS GATEWAY (2026-12-01): when opted in
+                # (GMAIL_FARM_SMS_GATEWAY=1 + TEXTBEE_API_KEY), send
+                # the verification SMS through the paired Android
+                # phone's SIM instead of asking a human to tap it.
+                # Extract the (short code, token) from the MTfln RPC
+                # by loading the cached begin URL as an iPhone, then
+                # POST it to textbee; on success reload the consent
+                # URL and let the step loop see whether verification
+                # completed — same as the interactive phone path.
+                # One attempt only per signup; on any failure fall
+                # through to stop-at-consent.
+                if (not gateway_tried
+                        and "devicephoneverification/consent" in url):
+                    gateway_tried = True
+                    import os as _os_gw
+                    _gw_begin = getattr(driver, "_qr_begin_url", "") or ""
+                    _gw_key = _os_gw.environ.get("TEXTBEE_API_KEY", "")
+                    if (_os_gw.environ.get("GMAIL_FARM_SMS_GATEWAY") == "1"
+                            and _gw_key and _gw_begin):
+                        try:
+                            from gmail_farm.sms_gateway import (
+                                extract_sms_details, send_sms)
+                            _sc, _tok = extract_sms_details(
+                                driver, _gw_begin, IPHONE_UA)
+                            if _tok:
+                                _ok, _bid, _err = send_sms(
+                                    _gw_key, _tok, _sc or "244444")
+                                if _ok:
+                                    _log.info("sms gateway: sent token "
+                                              "to %s (batch %s)",
+                                              _sc, _bid)
+                                    consent_waited = True
+                                    started = time.monotonic()
+                                    last_step = ""
+                                    same_step_count = 0
+                                    try:
+                                        driver.get(url)
+                                    except Exception as _exc:  # noqa: BLE001
+                                        _log.warning(
+                                            "sms gateway reload failed: %s",
+                                            _exc)
+                                    time.sleep(2)
+                                    continue
+                                _log.warning("sms gateway: send failed: %s",
+                                             _err)
+                            else:
+                                _log.warning("sms gateway: no SMS details "
+                                             "extracted from begin URL")
+                        except Exception as _exc:  # noqa: BLE001
+                            _log.warning("sms gateway failed: %s", _exc)
                 # STOP-AT-CONSENT: the downgrade landed the tab on
                 # the consent page. Do NOT click "Send SMS" (on this
                 # desktop browser it errors out, no SIM) — the
