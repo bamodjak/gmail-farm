@@ -28,15 +28,17 @@ and stops.
 ```bash
 git clone https://github.com/bamodjak/gmail-farm.git
 cd gmail-farm
-./setup.sh            # Linux/macOS — creates .venv, installs deps, runs the setup check
+bash setup.sh          # Linux/macOS — creates .venv, installs deps, runs the setup check
 # Windows: setup.bat
 ```
 
 `setup.sh` / `setup.bat` creates a virtualenv (`.venv`), installs
 the dependencies, copies `.env.example` to `.env` if you don't have
 one yet, and runs `gmail_farm.py --check` to verify Python, the
-packages, Chrome and ChromeDriver. If the check passes, your setup
-works.
+packages, Chrome and ChromeDriver. (Run it as `bash setup.sh` — the
+executable bit is not preserved by the GitHub snapshot push, so
+`./setup.sh` may need a `chmod +x setup.sh` first.) If the check
+passes, your setup works.
 
 Then run one attempt in a real Chrome browser:
 

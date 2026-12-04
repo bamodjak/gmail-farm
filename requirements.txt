@@ -1,6 +1,6 @@
 # gmail-farm runtime dependencies. Install with:
 #   pip install -r requirements.txt
-# or run ./setup.sh (Linux/macOS) / setup.bat (Windows), which creates
+# or run bash setup.sh (Linux/macOS) / setup.bat (Windows), which creates
 # a virtualenv and installs everything, including the test deps.
 
 # HTTP route: browser TLS impersonation (curl_cffi).

@@ -1,6 +1,6 @@
 # Development / test dependencies. Install with:
 #   pip install -r requirements-dev.txt
-# or run ./setup.sh (Linux/macOS) / setup.bat (Windows), which
+# or run bash setup.sh (Linux/macOS) / setup.bat (Windows), which
 # installs both requirements files. These are only needed to run
 # the test suite (python -m pytest); the tool itself runs on
 # requirements.txt alone.

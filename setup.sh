@@ -2,7 +2,7 @@
 # gmail-farm one-command setup (Linux / macOS).
 # Creates .venv, installs dependencies, copies .env.example to .env
 # (only if you don't have one yet), and runs the setup check.
-# Usage: ./setup.sh
+# Usage: bash setup.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 

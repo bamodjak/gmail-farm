@@ -10,7 +10,7 @@ never solves a CAPTCHA. Keep it that way.
 ```bash
 git clone https://github.com/bamodjak/gmail-farm.git
 cd gmail-farm
-./setup.sh            # Linux/macOS (Windows: setup.bat)
+bash setup.sh          # Linux/macOS (Windows: setup.bat)
 ```
 
 `setup.sh` creates `.venv`, installs the runtime + test dependencies,
