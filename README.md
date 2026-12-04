@@ -32,11 +32,13 @@ git clone https://github.com/bamodjak/gmail-farm.git
 cd gmail-farm
 ```
 
+If you already cloned it before, don't clone again — `cd gmail-farm` then `git pull`.
+
 Set up (creates a virtualenv, installs the dependencies, copies `.env.example` to `.env` if you don't have one yet, and runs a setup check):
 
 ```bash
 # Windows:
-setup.bat
+.\setup.bat
 ```
 
 ```bash
@@ -56,6 +58,18 @@ Easiest way to run it — a window with buttons, no commands to type:
 ```bash
 # Linux / macOS: bash run-gui.sh, or run:
 .venv/bin/python gmail_farm_gui.py
+```
+
+Or the menu in your terminal (same options, no window):
+
+```bash
+# Windows:
+.venv\Scripts\python.exe gmail_farm_cli.py
+```
+
+```bash
+# Linux / macOS:
+.venv/bin/python gmail_farm_cli.py
 ```
 
 Or the raw command line, one attempt in a real Chrome browser:
@@ -316,6 +330,7 @@ still blocks bulk creation.
 ```
 gmail_farm.py              CLI entrypoint (thin wrapper)
 gmail_farm_gui.py          Tkinter GUI — Run/Stop, live log, accounts list, setup check (stdlib only)
+gmail_farm_cli.py          menu CLI — numbered menu, 0 = exit (stdlib only, same options as the GUI)
 run-gui.bat / run-gui.sh   double-click GUI launcher (Windows / Linux/macOS)
 gmail_farm/
   config.py                CLI/env config + validation
