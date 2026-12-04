@@ -25,26 +25,49 @@ and stops.
 
 ## Quickstart (5 minutes)
 
+You need three things first: **Git**, **Python 3.9+**, and **Google Chrome**. The setup script installs the Python packages for you, but it cannot install Python, Git, or Chrome — get those first if you don't have them.
+
 ```bash
 git clone https://github.com/bamodjak/gmail-farm.git
 cd gmail-farm
-bash setup.sh          # Linux/macOS — creates .venv, installs deps, runs the setup check
-# Windows: setup.bat
 ```
 
-`setup.sh` / `setup.bat` creates a virtualenv (`.venv`), installs
-the dependencies, copies `.env.example` to `.env` if you don't have
-one yet, and runs `gmail_farm.py --check` to verify Python, the
-packages, Chrome and ChromeDriver. (Run it as `bash setup.sh` — the
-executable bit is not preserved by the GitHub snapshot push, so
-`./setup.sh` may need a `chmod +x setup.sh` first.) If the check
-passes, your setup works.
-
-Then run one attempt in a real Chrome browser:
+Set up (creates a virtualenv, installs the dependencies, copies `.env.example` to `.env` if you don't have one yet, and runs a setup check):
 
 ```bash
+# Windows:
+setup.bat
+```
+
+```bash
+# Linux / macOS:
+bash setup.sh
+```
+
+If the check passes, your setup works. (Run the Linux script as `bash setup.sh` — the executable bit is not preserved by the GitHub snapshot push, so `./setup.sh` may need a `chmod +x setup.sh` first.)
+
+Easiest way to run it — a window with buttons, no commands to type:
+
+```bash
+# Windows: double-click run-gui.bat, or run:
+.venv\Scripts\python.exe gmail_farm_gui.py
+```
+
+```bash
+# Linux / macOS: bash run-gui.sh, or run:
+.venv/bin/python gmail_farm_gui.py
+```
+
+Or the raw command line, one attempt in a real Chrome browser:
+
+```bash
+# Windows:
+.venv\Scripts\python.exe gmail_farm.py --count 1 --browser
+```
+
+```bash
+# Linux / macOS:
 .venv/bin/python gmail_farm.py --count 1 --browser
-# Windows: .venv\Scripts\python.exe gmail_farm.py --count 1 --browser
 ```
 
 That is the whole happy path. What happens next depends on Google:
@@ -292,6 +315,8 @@ still blocks bulk creation.
 
 ```
 gmail_farm.py              CLI entrypoint (thin wrapper)
+gmail_farm_gui.py          Tkinter GUI — Run/Stop, live log, accounts list, setup check (stdlib only)
+run-gui.bat / run-gui.sh   double-click GUI launcher (Windows / Linux/macOS)
 gmail_farm/
   config.py                CLI/env config + validation
   identities.py            random identity generation
