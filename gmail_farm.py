@@ -121,6 +121,14 @@ def _find_chrome() -> tuple[str | None, str]:
         os.path.expanduser("~/.cache/chrome-for-testing/chrome-linux64/chrome"),
         os.path.expanduser("~/.cache/chrome-for-testing/google-chrome-linux64/chrome"),
     ]
+    # Windows standard install locations — Chrome is usually not on PATH,
+    # so shutil.which() misses it even when it is installed.
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_name)
+        if base:
+            candidates.append(
+                os.path.join(base, "Google", "Chrome", "Application", "chrome.exe")
+            )
     for path in candidates:
         if os.path.isfile(path):
             how = "cache" if "chrome-for-testing" in path else "standard"

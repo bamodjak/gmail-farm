@@ -20,7 +20,10 @@ def test_record_and_read(tmp_path):
     assert len(records) == 1
     assert records[0]["username"] == ident.username
     # The file holds passwords: owner-only (mode 600).
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    # Windows has no Unix permission bits (os.chmod is best-effort there),
+    # so the mode check only applies on POSIX.
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
 def test_resume_skips_seen_usernames(tmp_path):
