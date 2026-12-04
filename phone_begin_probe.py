@@ -5,12 +5,57 @@ Uses gmail_farm.browser.create_driver so the VM's egress proxy is
 handled the same way the signup attempts do it, then overrides the
 UA to iPhone via CDP before navigating.
 Usage: phone_begin_probe.py <begin-url>"""
+import json
 import os
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gmail_farm.browser import create_driver, close_driver, IPHONE_UA
+
+# JS hook: wrap fetch + XHR so every request/response the page makes
+# (including the RPC fired by "Send SMS") is recorded in
+# window.__netlog with its URL and response body. Installed after the
+# page loads, before the click, so the click's RPC is captured.
+NETLOG_HOOK = """
+window.__netlog = [];
+(function () {
+  var push = function (e) { try { window.__netlog.push(e); } catch (_) {} };
+  var of = window.fetch;
+  window.fetch = function () {
+    var args = arguments;
+    var url = (args[0] && args[0].url) ? args[0].url : String(args[0]);
+    return of.apply(this, args).then(function (res) {
+      try {
+        res.clone().text().then(function (t) {
+          push({kind: 'fetch', url: url, status: res.status,
+                body: (t || '').slice(0, 8000)});
+        }).catch(function () {});
+      } catch (_) {}
+      return res;
+    });
+  };
+  var oo = XMLHttpRequest.prototype.open;
+  var os = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (m, u) {
+    this._m = m; this._u = u; return oo.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function (b) {
+    var x = this;
+    x.addEventListener('load', function () {
+      push({kind: 'xhr', method: x._m, url: x._u, status: x.status,
+            body: (x.responseText || '').slice(0, 8000)});
+    });
+    return os.apply(this, arguments);
+  };
+  // Also catch any sms: / intent URL the page tries to open.
+  var ow = window.open;
+  window.open = function (u) {
+    push({kind: 'window.open', url: String(u)});
+    return ow.apply(this, arguments);
+  };
+})();
+"""
 
 BEGIN_URL = sys.argv[1]
 
@@ -68,6 +113,12 @@ try:
     with open(out, "w", encoding="utf-8") as fh:
         fh.write(driver.page_source or "")
     print("saved:", out)
+    # Install the network hook now (page loaded, click not yet made).
+    try:
+        driver.execute_script(NETLOG_HOOK)
+        print("netlog hook installed")
+    except Exception as exc:  # noqa: BLE001
+        print("netlog hook failed:", exc)
     # Click "Send SMS" on the phone's page and see what it does: the
     # real flow opens the SMS app with a pre-filled code to send to
     # Google. In this browser there is no SMS app, so observe the URL
@@ -90,6 +141,22 @@ try:
         with open(out2, "w", encoding="utf-8") as fh:
             fh.write(driver.page_source or "")
         print("saved:", out2)
+        # Dump the captured network traffic (the click's RPC, if any).
+        try:
+            netlog = driver.execute_script(
+                "return window.__netlog || []") or []
+            out3 = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "runs", "begin-phone-netlog.json")
+            with open(out3, "w", encoding="utf-8") as fh:
+                json.dump(netlog, fh, indent=2)
+            print("netlog entries:", len(netlog), "saved:", out3)
+            for entry in netlog:
+                print("NET:", entry.get("kind"),
+                      (entry.get("url") or "")[:110],
+                      "status", entry.get("status"))
+        except Exception as exc:  # noqa: BLE001
+            print("netlog dump failed:", exc)
     except Exception as exc:  # noqa: BLE001
         print("Send SMS click failed:", exc)
 finally:

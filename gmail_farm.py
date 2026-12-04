@@ -58,6 +58,16 @@ from gmail_farm.identities import generate_identity
 from gmail_farm.logging_setup import setup_logging
 from gmail_farm.storage import AccountStore, read_records
 
+# Load settings from a .env file when python-dotenv is installed and a
+# .env exists (see .env.example). Plain environment variables and CLI
+# flags always win over .env values (load_dotenv never overrides
+# existing vars). Optional: the tool works without python-dotenv.
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 # HttpClient / SignupFlow are imported lazily inside main() (HTTP path
 # only) so the --browser route and --help work without curl_cffi.
 

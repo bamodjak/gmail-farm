@@ -2,31 +2,71 @@
 
 **Create Gmail accounts automatically, from the command line.**
 
-You give it a number. It opens Google's signup, fills in a random
-name, birthday, username and password, and tries to finish the
-account. Each attempt is saved to `accounts.jsonl` (email, password,
-and how far it got).
+You give it a number. It opens Google's signup in a real Chrome
+browser, fills in a random name, birthday, username and password,
+and tries to finish the account. Each attempt is saved to
+`accounts.jsonl` (email, password, and how far it got).
 
 It is a public, general-purpose tool: no hardcoded personal details,
 nothing tied to one person's setup. Every setting is a CLI flag or an
-environment variable, and it runs on Windows, Mac and Linux.
+environment variable, and it runs on Windows, Mac and Linux. It never
+pays for anything, never uses anyone else's phone number, and never
+solves a CAPTCHA. If it cannot finish an account honestly, it says so
+and stops.
 
-## The short version
+> **Honest status first:** on a datacenter IP, Google asks for phone
+> verification on every attempt, and this tool creates **0 accounts
+> on its own** there. It gets you to that check — and, with the QR
+> fallback, turns it into a page where your own phone can finish the
+> job in one tap. On your own machine (a residential IP, a warmed-up
+> browser profile) you may see a phone-number field, or no
+> verification at all, instead. See [Honest status](#honest-status-verified-2026-11-23)
+> for the exact numbers.
 
-- **It fills the whole signup form by itself** — name, birthday,
-  username, password — in a real Chrome browser.
-- **The hard part is Google's verification.** After the form, Google
-  almost always asks you to prove you are human with a phone. There
-  are three versions of that check, and the tool handles each one
-  differently (see "How verification works" below).
-- **It never pays for anything, never uses anyone else's phone
-  number, and never solves a CAPTCHA.** If it cannot finish an
-  account honestly, it says so and stops.
-- **Today, on a datacenter IP, it creates 0 accounts on its own.**
-  Google shows a phone check on every attempt. The tool gets you to
-  that check — and, with the QR fallback trick, turns it into a page
-  where your own phone can finish the job in one tap. Read the
-  Honest status section for the exact numbers.
+## Quickstart (5 minutes)
+
+```bash
+git clone https://github.com/bamodjak/gmail-farm.git
+cd gmail-farm
+./setup.sh            # Linux/macOS — creates .venv, installs deps, runs the setup check
+# Windows: setup.bat
+```
+
+`setup.sh` / `setup.bat` creates a virtualenv (`.venv`), installs
+the dependencies, copies `.env.example` to `.env` if you don't have
+one yet, and runs `gmail_farm.py --check` to verify Python, the
+packages, Chrome and ChromeDriver. If the check passes, your setup
+works.
+
+Then run one attempt in a real Chrome browser:
+
+```bash
+.venv/bin/python gmail_farm.py --count 1 --browser
+# Windows: .venv\Scripts\python.exe gmail_farm.py --count 1 --browser
+```
+
+That is the whole happy path. What happens next depends on Google:
+- The form fills and submits. If Google asks for a phone number,
+  pass your own with `--phone +15551234567` and type the SMS code
+  at the console prompt.
+- If Google shows a QR code, the tool saves it to `qr_codes/` and
+  waits — scan it with your phone, press Enter, and the signup
+  continues.
+- If it cannot finish honestly, it records the attempt as
+  `phone_verification` and moves on. Nothing is faked.
+
+See your accounts any time with:
+
+```bash
+.venv/bin/python gmail_farm.py --list     # every attempt, one block each
+.venv/bin/python gmail_farm.py --export   # write accounts.csv
+```
+
+To verify your setup without a signup, run the test suite:
+
+```bash
+.venv/bin/python -m pytest
+```
 
 ## How verification works (plain version)
 
@@ -66,22 +106,6 @@ reloads the page and finishes the signup if verification completed.
 The tool records the account as `consent` (not `created`) until the signup
 is actually finished.
 
-## Quick start
-
-```
-python3 gmail_farm.py --count 5            # attempt 5 accounts (HTTP)
-python3 gmail_farm.py --count 0 --delay 120 # loop forever, 2 min apart
-python3 gmail_farm.py --count 1 --dry-run   # bootstrap only, no signup step
-python3 gmail_farm.py --count 3 --proxy http://127.0.0.1:8080
-python3 gmail_farm.py --count 1 --browser   # real Chrome instead of HTTP
-python3 gmail_farm.py --count 1 --browser --phone +15551234567
-```
-
-Each attempt is recorded in `accounts.jsonl` (one JSON object per
-line: email, password, stage reached, timestamp). The file is
-created with mode 600 because it contains passwords — keep it private.
-Logs go to `gmail-farm.log` and the console.
-
 ## Seeing your accounts
 
 `accounts.jsonl` is the source of truth, but reading raw JSON is
@@ -107,20 +131,51 @@ view — `accounts.jsonl` stays the source of truth, and it stays
 mode 600: it contains passwords, so keep it private and do not
 share the CSV around either.
 
-## Install
+## Install (manual)
+
+If you would rather not run `setup.sh` / `setup.bat`:
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python3 gmail_farm.py --check    # verify the setup, then run:
-python3 gmail_farm.py --count 1
+python3 gmail_farm.py --count 1 --browser
 ```
 
-Requires Python 3.9+ and `curl_cffi` (browser TLS impersonation).
-`--check` verifies Python, the required packages, Google Chrome
-and ChromeDriver, one line per check, and exits without attempting
-a signup — run it first if anything fails.
+Requires Python 3.9+ and Google Chrome (any recent version) for the
+`--browser` route. `--check` verifies Python, the required packages,
+Google Chrome and ChromeDriver, one line per check, and exits without
+attempting a signup — run it first if anything fails. If Chrome is
+installed somewhere unusual, point the tool at it with
+`GMAIL_FARM_CHROME_BIN=/path/to/chrome` (or `CHROME_BIN`).
+
+To run the test suite as well, install the dev dependencies:
+
+```bash
+pip install -r requirements-dev.txt
+python3 -m pytest
+```
+
+## Configuration
+
+Every setting is a CLI flag or an environment variable (see
+[Options](#options)). For settings you use every time, copy the
+example file and edit it — the tool loads it automatically:
+
+```bash
+cp .env.example .env
+```
+
+`.env` is gitignored; never commit it. The settings that matter most
+for a first run:
+
+| Setting | What it does |
+| --- | --- |
+| `GMAIL_FARM_PHONE` | Your own phone number (E.164, e.g. `+15551234567`). Only used with `--browser` when Google asks for phone verification. |
+| `GMAIL_FARM_SMS_GATEWAY=1` + `TEXTBEE_API_KEY` | Optional, free textbee tier: send the Google verification SMS from your own Android phone's SIM instead of tapping it by hand. Needs a textbee account and the app on your phone. |
+| `GMAIL_FARM_PROXY` | Optional HTTP(S) proxy, e.g. `http://127.0.0.1:8080`. |
+| `GMAIL_FARM_CHROME_BIN` | Chrome binary path, only if Chrome is not on PATH. |
 
 ### Browser route (`--browser`)
 
@@ -244,13 +299,28 @@ gmail_farm/
   local_proxy.py           localhost forwarding proxy (adds upstream
                            Proxy-Authorization; Chrome ignores creds
                            in --proxy-server)
+  sms_gateway.py           textbee SMS gateway (send the Google
+                           verification SMS from your own Android
+                           phone's SIM; opt-in, GMAIL_FARM_SMS_GATEWAY=1)
   storage.py               resume-safe JSONL account store
   logging_setup.py         console + file logging
+tests/                     pytest suite (no network, no Chrome, no signup)
+setup.sh / setup.bat       one-command setup (Linux/macOS / Windows)
+.env.example               config template (copy to .env, never commit it)
+CONTRIBUTING.md            how to test a change and submit it
 ```
 
 Resume-safe: restarting never retries or duplicates a username that
 is already in `accounts.jsonl`. Each record is appended with a flush
 + fsync, so a crash cannot lose it.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md): how to set up for
+development, run the tests (`python -m pytest`), test the live
+browser route by hand, and submit a pull request. The short version:
+no secrets ever, no paid service required, and update the honest
+status notes when a change affects a live Google flow.
 
 ## Honest status (verified 2026-11-23)
 
@@ -445,8 +515,7 @@ so it is a fallback, not bulk creation.
 
 **Bulk path (no per-account human step) — 0 created in 30 browser
 attempts (2026-11-22/23; 29 recorded in `accounts.jsonl`, 0
-created).** GitHub research (code read, not just descriptions — see
-`~/workspace/storebot/farm/IDEAS.md`) found no public code that
+created).** GitHub research (code read, not just descriptions) found no public code that
 technically bypasses Google's verification; every repo either warms
 the profile / lowers the risk score or pays for SMS. Every
 implementable idea in that file has now been tried live and

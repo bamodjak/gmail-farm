@@ -1,4 +1,22 @@
+# gmail-farm runtime dependencies. Install with:
+#   pip install -r requirements.txt
+# or run ./setup.sh (Linux/macOS) / setup.bat (Windows), which creates
+# a virtualenv and installs everything, including the test deps.
+
+# HTTP route: browser TLS impersonation (curl_cffi).
 curl_cffi>=0.7
-# Browser fallback path only (gmail_farm/browser.py):
+
+# Browser route (gmail_farm/browser.py): real Chrome via Selenium.
+# webdriver-manager downloads the matching ChromeDriver automatically,
+# so there is nothing to install by hand on Windows, Mac or Linux.
 selenium>=4.15.0
 webdriver-manager>=4.0.0
+
+# Optional config: load settings from a .env file (see .env.example).
+# The tool works without it — plain environment variables work too.
+python-dotenv>=1.0
+
+# Optional: QR-code decode fallback (reads the QR code image itself).
+# Only needed if you want the QR-downgrade path to decode QR codes
+# from images instead of the page. Uncomment to install:
+# opencv-python-headless>=4.8

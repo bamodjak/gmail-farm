@@ -2,9 +2,13 @@ __pycache__/
 *.pyc
 *.pyo
 *.log
+*.log.*
 accounts.jsonl
+accounts.csv
 qr_codes/
 runs/
+profiles/
 .venv/
 venv/
 .env
+.pytest_cache/
