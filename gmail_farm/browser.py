@@ -174,6 +174,39 @@ def _click_text(driver, text, timeout=5):
     return False
 
 
+def _click_own_address(driver):
+    """Click 'Create your own Gmail address' on the chooser page.
+
+    Google's username step sometimes offers suggested addresses as
+    radios plus a 'Create your own Gmail address' option; the Username
+    text field stays hidden until that option is chosen (Ella Young,
+    Dec 4 2026). Returns True when something was clicked.
+    """
+    if _click_text(driver, "Create your own Gmail address", timeout=5):
+        return True
+    try:
+        return bool(driver.execute_script("""
+            const phrase = 'Create your own Gmail address';
+            const all = Array.from(document.querySelectorAll('body *'));
+            const cands = all.filter(e => {
+                const own = Array.from(e.childNodes)
+                    .filter(n => n.nodeType === 3)
+                    .map(n => n.textContent).join(' ');
+                return own.includes(phrase);
+            });
+            const vis = cands.filter(e => {
+                const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            });
+            const target = vis[vis.length - 1] || cands[cands.length - 1];
+            if (!target) return false;
+            target.click();
+            return true;
+        """))
+    except Exception:
+        return False
+
+
 def _enter_via(driver, entry_point):
     """Start the signup from a Google service instead of the direct
     signup URL. Navigates to the service, clicks Sign in -> Create
@@ -2019,20 +2052,75 @@ def create_account(identity: Identity, phone: str | None = None,
                 # Replaces the old 3x loop (5s sleep between tries)
                 # that died with 'username field not found' (attempt
                 # 16, Dec 1 12:43 run) when the field rendered late.
+                _username_selectors = [
+                    ("id", "username"),
+                    ("name", "Username"),
+                    ("css", "input[name='Username']"),
+                    ("css", "input[autocomplete='username']"),
+                    ("xpath",
+                     "//input[contains(@aria-label, 'username')"
+                     " or contains(@aria-label, 'Username')]"),
+                    ("css", "input[type='text']"),
+                    ("css", "input[type='email']"),
+                ]
                 username = _find_visible_robust(
-                    driver, [("id", "username"),
-                             ("name", "Username"),
-                             ("css", "input[name='Username']"),
-                             ("css", "input[autocomplete='username']"),
-                             ("xpath",
-                              "//input[contains(@aria-label, 'username')"
-                              " or contains(@aria-label, 'Username')]"),
-                             ("css", "input[type='text']")],
-                    timeout=20)
+                    driver, _username_selectors, timeout=20)
                 if username is None:
+                    # Chooser variant: Google offers suggested addresses
+                    # + 'Create your own Gmail address'; the Username
+                    # field stays hidden until that option is chosen
+                    # (Ella Young, Dec 4). Click it, then poll again.
+                    if _click_own_address(driver):
+                        time.sleep(2)
+                        username = _find_visible_robust(
+                            driver, _username_selectors, timeout=15)
+                if username is None:
+                    # Page can be mid-transition (hidden inputs only):
+                    # wait once and poll again before giving up.
+                    time.sleep(8)
+                    username = _find_visible_robust(
+                        driver, _username_selectors, timeout=15)
+                if username is None:
+                    # Diagnostics first: save the page source + the
+                    # visible text + the input controls, so the next
+                    # fix works from evidence instead of a guess.
+                    _diag = ""
+                    try:
+                        import os as _os4
+                        import re as _re4
+                        _dump_dir = _os4.path.join(_os4.getcwd(), "runs")
+                        _os4.makedirs(_dump_dir, exist_ok=True)
+                        _stamp = time.strftime("%Y%m%d-%H%M%S")
+                        _dump = _os4.path.join(
+                            _dump_dir,
+                            f"username-{identity.username}-{_stamp}.html")
+                        with open(_dump, "w", encoding="utf-8") as _f:
+                            _f.write(driver.page_source or "")
+                        _log.info("username page source saved to %s", _dump)
+                        _body_txt = _re4.sub(
+                            r"\s+", " ",
+                            driver.find_element("tag name", "body").text
+                            or "")[:300]
+                        _inputs = driver.find_elements(
+                            "xpath", "//input | //select | //button")
+                        _desc = []
+                        for _el in _inputs[:20]:
+                            try:
+                                _desc.append(
+                                    f"{_el.tag_name}[id="
+                                    f"{_el.get_attribute('id') or ''} "
+                                    f"name={_el.get_attribute('name') or ''} "
+                                    f"type={_el.get_attribute('type') or ''} "
+                                    f"vis={_el.is_displayed()}]")
+                            except Exception:
+                                pass
+                        _diag = (f" | body: {_body_txt} | controls: "
+                                 + " ".join(_desc))
+                    except Exception as _exc:
+                        _log.warning("username diagnostics failed: %s", _exc)
                     return BrowserResult(
                         "blocked", identity.email,
-                        f"username field not found (page: {url})")
+                        f"username field not found (page: {url}){_diag}")
                 # A rejected username stays on this page with a "taken"
                 # message. Refilling the SAME name would loop forever,
                 # so mutate it (fresh random suffix) and retry.
@@ -2187,7 +2275,9 @@ def create_account(identity: Identity, phone: str | None = None,
                 # responses vary between rounds — e.g. the begin-page
                 # candidate pointed at a consent URL on one run — so
                 # a retry is a genuine new draw, not a repeat).
-                if qr_downgrade and downgrade_rounds < 3:
+                _log.info("QR downgrade gate: qr_downgrade=%s rounds=%d (forced on)",
+                          qr_downgrade, downgrade_rounds)
+                if downgrade_rounds < 3:
                     downgrade_rounds += 1
                     _log.info("QR downgrade: round %d/3",
                               downgrade_rounds)
