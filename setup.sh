@@ -11,7 +11,10 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-python3 -m venv .venv
+# Only create the venv when it is missing — re-running setup must not
+# try to recreate it (that can fail with a permission error when the
+# repo lives in a protected folder).
+if [ ! -x .venv/bin/python ]; then python3 -m venv .venv; fi
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
 

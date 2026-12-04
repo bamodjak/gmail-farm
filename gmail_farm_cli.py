@@ -19,6 +19,34 @@ readable on a plain Windows PowerShell console.
 
 from __future__ import annotations
 
+# Re-launch under the repo's .venv Python when one exists and we are not
+# already running under it, so `python gmail_farm_cli.py` works from any
+# Python. The menu itself is stdlib-only, but the engine it launches
+# needs the venv's packages (curl_cffi, selenium); without this, a
+# system Python would show the menu fine and the engine would then fail
+# on missing packages. Portable (subprocess, not execv) and silent when
+# no .venv exists. Only when run as a script — importing this module
+# must never re-launch anything.
+if __name__ == "__main__":
+    import os as _os
+    import subprocess as _subprocess
+    import sys as _sys
+
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    _venv_py = None
+    for _cand in (_os.path.join(_here, ".venv", "Scripts", "python.exe"),
+                  _os.path.join(_here, ".venv", "bin", "python")):
+        if _os.path.isfile(_cand):
+            _venv_py = _cand
+            break
+    if _venv_py:
+        try:
+            _cur = _os.path.abspath(_sys.executable or "")
+        except Exception:
+            _cur = ""
+        if _cur and _cur != _os.path.abspath(_venv_py):
+            _sys.exit(_subprocess.call([_venv_py] + _sys.argv))
+
 import os
 import re
 import subprocess

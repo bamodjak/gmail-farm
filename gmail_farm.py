@@ -185,6 +185,16 @@ def run_setup_check() -> int:
               "fallback needs it; pip install opencv-python-headless "
               "to enable it)")
 
+    # Tkinter — only the GUI needs it (the menu CLI and the engine are
+    # fine without it). Optional: a missing tkinter must not fail the
+    # setup, but the user should know before launching the GUI.
+    ok, detail = _check_import("tkinter")
+    if ok:
+        print("Tkinter — OK (GUI available)")
+    else:
+        print("Tkinter — missing (only the GUI needs it; on Windows it "
+              "comes with Python, on Linux install python3-tk)")
+
     # Google Chrome.
     chrome_path, how = _find_chrome()
     if chrome_path is None:

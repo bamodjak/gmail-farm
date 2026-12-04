@@ -6,7 +6,10 @@ REM Usage: setup.bat
 setlocal
 cd /d %~dp0
 where python >nul 2>nul || (echo Python not found - install Python 3.9+ from https://www.python.org/downloads/ and retry. & exit /b 1)
-python -m venv .venv
+REM Only create the venv when it is missing — re-running setup must not
+REM try to recreate it (that fails with a permission error when the
+REM repo lives in a protected folder, e.g. C:\Windows\System32).
+if not exist .venv\Scripts\python.exe python -m venv .venv
 .venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
 if not exist .env copy .env.example .env

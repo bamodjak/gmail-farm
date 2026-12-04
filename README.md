@@ -32,6 +32,8 @@ git clone https://github.com/bamodjak/gmail-farm.git
 cd gmail-farm
 ```
 
+Clone into your user folder (for example `C:\Users\YourName`), not into `C:\Windows\System32` or `Program Files` — those are protected folders and setup will hit permission errors there.
+
 If you already cloned it before, don't clone again — `cd gmail-farm` then `git pull`.
 
 Set up (creates a virtualenv, installs the dependencies, copies `.env.example` to `.env` if you don't have one yet, and runs a setup check):
