@@ -82,10 +82,14 @@ def random_username(first: str, last: str, rng: random.Random) -> str:
     base = (first + "." + last).lower()
     base = "".join(c for c in base if c in _USERNAME_ALPHABET + ".")
     base = base.strip(".")
-    suffix = "".join(rng.choice(_USERNAME_ALPHABET) for _ in range(rng.randint(2, 4)))
-    # Occasionally use a year suffix instead of random letters.
-    if rng.random() < 0.3:
-        suffix = str(rng.randint(1990, 2025))
+    # High-entropy suffix: 5-6 random alphanumerics (~60M+ combos).
+    # Short suffixes (2-4 chars, or a bare year like 2024) are
+    # near-certainly taken for common names — the Dec 5 05:03 run
+    # burned all 3 username retries on henry.torres2024/603/540,
+    # every one "That username is taken", and died at the username
+    # step before ever reaching the phone wall.
+    suffix = "".join(rng.choice(_USERNAME_ALPHABET)
+                     for _ in range(rng.randint(5, 6)))
     username = f"{base}{suffix}"
     if len(username) < 6:
         username = username + "".join(rng.choice(_USERNAME_ALPHABET) for _ in range(6 - len(username)))

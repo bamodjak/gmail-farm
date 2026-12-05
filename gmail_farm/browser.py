@@ -173,7 +173,13 @@ def _click_text(driver, text, timeout=5):
         try:
             el = WebDriverWait(driver, timeout).until(
                 EC.element_to_be_clickable((By.XPATH, xpath)))
-            driver.execute_script("arguments[0].click();", el)
+            # Human-like click (run 39 helper: JS clicks carry no
+            # cursor coordinates — a bot tell Google's signup JS
+            # checks). JS click stays as fallback.
+            try:
+                human_click(driver, el)
+            except Exception:  # noqa: BLE001 - JS fallback below
+                driver.execute_script("arguments[0].click();", el)
             time.sleep(2)
             return True
         except Exception:  # noqa: BLE001 - try the next selector
@@ -1009,8 +1015,14 @@ def _find_visible_robust(driver, selectors, timeout=20, poll=0.25):
 
 
 def _fill_field_smart(driver, element, value):
-    """Fill a field with fallbacks: send_keys, then JS value + input/
-    change events, then ActionChains click + type."""
+    """Fill a field with fallbacks: human typing (real keystrokes
+    with per-key delays), then bulk send_keys, then JS value +
+    input/change events, then ActionChains click + type."""
+    try:
+        human_typing(element, value)
+        return True
+    except Exception:  # noqa: BLE001 - try the next strategy
+        pass
     try:
         element.clear()
         element.send_keys(value)
@@ -1048,7 +1060,15 @@ def _click_next(driver):
         try:
             btn = WebDriverWait(driver, 5).until(
                 EC.element_to_be_clickable((By.XPATH, xpath)))
-            driver.execute_script("arguments[0].click();", btn)
+            # Think-time: a human reads the page before Next.
+            time.sleep(random.uniform(0.8, 2.0))
+            # Human-like click (run 39 helper: JS clicks carry no
+            # cursor coordinates — a bot tell Google's signup JS
+            # checks). JS click stays as fallback.
+            try:
+                human_click(driver, btn)
+            except Exception:  # noqa: BLE001 - JS fallback below
+                driver.execute_script("arguments[0].click();", btn)
             time.sleep(1.5)
             return True
         except Exception:  # noqa: BLE001 - try the next selector
@@ -1080,9 +1100,12 @@ def _try_skip_phone(driver):
         except Exception:  # noqa: BLE001 - body text is best-effort
             before_body = ""
         try:
-            driver.execute_script("arguments[0].click();", btn)
-        except Exception:  # noqa: BLE001 - try the next selector
-            continue
+            human_click(driver, btn)
+        except Exception:  # noqa: BLE001 - JS fallback below
+            try:
+                driver.execute_script("arguments[0].click();", btn)
+            except Exception:  # noqa: BLE001 - try the next selector
+                continue
         time.sleep(2)
         after_url = driver.current_url or ""
         try:
@@ -1799,7 +1822,10 @@ def _switch_to_gmail_address(driver) -> bool:
         try:
             btn = WebDriverWait(driver, 3).until(
                 EC.element_to_be_clickable((By.XPATH, xpath)))
-            driver.execute_script("arguments[0].click();", btn)
+            try:
+                human_click(driver, btn)
+            except Exception:  # noqa: BLE001 - JS fallback below
+                driver.execute_script("arguments[0].click();", btn)
             time.sleep(2)
             return True
         except Exception:  # noqa: BLE001 - try the next selector
@@ -2544,9 +2570,15 @@ def create_account(identity: Identity, phone: str | None = None,
                         _log.info("username taken; using Google's "
                                   "suggested name %s", identity.username)
                     else:
+                        # 5 random alphanumerics (~60M combos): the old
+                        # 3-digit retry (100-999) kept colliding on
+                        # common names — Dec 5 05:03: 603 then 540,
+                        # both "taken".
                         base = _re.sub(r"\d+$", "", identity.username)
                         identity.username = (
-                            f"{base}{random.randint(100, 999)}")
+                            base + "".join(random.choice(
+                                "abcdefghijklmnopqrstuvwxyz0123456789")
+                                for _ in range(5)))
                         _log.info("username taken; retrying as %s",
                                   identity.username)
                 try:
