@@ -58,18 +58,20 @@ _log = logging.getLogger(__name__)
 # ------------------------------------------------------------------ flags
 # Chrome flags that hide automation. The two that matter most are
 # --disable-blink-features=AutomationControlled (removes the
-# AutomationControlled blink flag) and the navigator.webdriver override
-# applied after launch (see create_driver). The rest remove automation
-# tells (infobars, extensions, first-run) and headless giveaways.
+# AutomationControlled blink flag) and the persistent
+# navigator.webdriver override installed via CDP in create_driver
+# (Page.addScriptToEvaluateOnNewDocument — a one-shot execute_script
+# on about:blank does NOT survive navigation, run 18). The rest
+# remove automation tells (infobars, extensions, first-run) and
+# headless giveaways. NOTE: --disable-webgl/--disable-webgl2 were
+# removed (run 18): a real desktop Chrome has WebGL, its absence
+# is itself a fingerprint anomaly; headless=new provides SwiftShader
+# WebGL so pages see a normal renderer.
 CHROME_FLAGS = [
     "--no-sandbox",
     "--disable-dev-shm-usage",
-    "--disable-gpu",
     "--disable-infobars",
     "--disable-notifications",
-    "--disable-software-rasterizer",
-    "--disable-webgl",
-    "--disable-webgl2",
     "--disable-logging",
     "--log-level=3",
     "--ignore-certificate-errors",
@@ -81,22 +83,21 @@ CHROME_FLAGS = [
     "--disable-extensions",
     "--disable-popup-blocking",
 ]
+# NOTE (run 19): --disable-gpu and --disable-software-rasterizer were
+# removed too — run 18's local probe showed WebGL is false with them
+# present and true with both gone (headless=new falls back to
+# SwiftShader). A real desktop Chrome has WebGL; its absence is a
+# fingerprint anomaly.
 
-# (user-agent, (width, height)) — UA and window size are always set
-# TOGETHER so the viewport matches the UA's OS (a Windows UA with a
-# phone-sized viewport is an instant fingerprint mismatch).
-USER_AGENTS = [
-    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", (1920, 1080)),
-    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", (1366, 768)),
-    ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", (1440, 900)),
-    ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", (1920, 1080)),
-    ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", (1920, 1080)),
-]
+# Desktop window sizes. There is deliberately NO desktop UA list
+# anymore (run 18): the old USER_AGENTS claimed Chrome/131 while
+# the live binary is 158.0.8127.36, so the UA header said 131 while
+# Sec-CH-UA / navigator.userAgentData said 158 — a direct,
+# server-visible contradiction. Desktop now sends Chrome's real
+# Linux UA + matching hints (consistent by construction); only the
+# window size is randomised. iPad/Android keep their spoofed UAs
+# (their CDP overrides set UA + hints together, so they agree).
+DESKTOP_WINDOW_SIZES = [(1920, 1080), (1366, 768), (1440, 900)]
 
 # Neutral sites visited before any Google signup URL, so the session
 # has history and cookies like a real browsing session. Kept short
@@ -152,6 +153,12 @@ ENTRY_POINTS = {
     "cloud-console": "https://console.cloud.google.com",
     "play": "https://play.google.com",
     "aistudio": "https://aistudio.google.com",
+    # Chrome Sync entry point (run-23 hypothesis, drfone single
+    # source): chrome://settings/syncSetup -> "Turn on sync" ->
+    # Create account. Untested; pass = a Skip/recovery page or the
+    # "Don't have an email address..." link; fail = same form +
+    # identical QR wall (risk decision is entry-point-independent).
+    "chromesync": "chrome://settings/syncSetup",
 }
 
 
@@ -207,6 +214,42 @@ def _click_own_address(driver):
         return False
 
 
+def _click_text_deep(driver, text, timeout=8):
+    """Click an element whose text contains ``text``, piercing
+    shadow DOMs (chrome://settings is all shadow roots, so plain
+    XPath cannot see its buttons). Returns True when clicked."""
+    import time as _time
+    end = _time.time() + timeout
+    script = """
+        const needle = arguments[0];
+        let best = null, bestArea = Infinity;
+        function walk(root) {
+            for (const el of root.querySelectorAll('*')) {
+                if (el.shadowRoot) walk(el.shadowRoot);
+                const t = (el.textContent || '').trim();
+                if (!t || !t.includes(needle)) continue;
+                if (el.offsetParent === null) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                const area = r.width * r.height;
+                if (area < bestArea) { best = el; bestArea = area; }
+            }
+        }
+        walk(document);
+        if (best) { best.click(); return true; }
+        return false;
+    """
+    while _time.time() < end:
+        try:
+            if driver.execute_script(script, text):
+                time.sleep(2)
+                return True
+        except Exception:  # noqa: BLE001 - page may still be loading
+            pass
+        time.sleep(1)
+    return False
+
+
 def _enter_via(driver, entry_point):
     """Start the signup from a Google service instead of the direct
     signup URL. Navigates to the service, clicks Sign in -> Create
@@ -222,6 +265,17 @@ def _enter_via(driver, entry_point):
         _log.warning("entry point %s: %s did not load", entry_point, start)
         return False
     time.sleep(2)
+    # Chrome Sync entry point: chrome://settings/syncSetup shows
+    # "Turn on sync" (shadow DOM — plain XPath cannot see it).
+    # Clicking it opens the Google sign-in page, where the generic
+    # "Create account" -> "For my personal use" flow takes over.
+    if entry_point == "chromesync":
+        if not _click_text(driver, "Turn on sync", timeout=5) \
+                and not _click_text_deep(driver, "Turn on sync"):
+            _log.warning("entry point %s: 'Turn on sync' not found",
+                         entry_point)
+            return False
+        time.sleep(2)
     # YouTube has a "Sign in" button; Drive/Photos have a
     # "Go to ..." button or go straight to sign-in. Either way,
     # the goal is the "Create account" link.
@@ -338,6 +392,7 @@ IPAD_MINI_NAVIGATOR_SPOOF = """
 (() => {
   const UA = "Mozilla/5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
   const AV = "5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
+  Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
   Object.defineProperty(navigator, 'userAgent', { get: () => UA, configurable: true });
   Object.defineProperty(navigator, 'appVersion', { get: () => AV, configurable: true });
   Object.defineProperty(navigator, 'platform', { get: () => 'iPad', configurable: true });
@@ -411,16 +466,17 @@ def _apply_ipad_mini_profile(driver):
 # test live.
 ANDROID_PHONE_UA = (
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36")
 ANDROID_PHONE_APP_VERSION = (
     "5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36")
 ANDROID_PHONE_WINDOW = (412, 915)
 
 ANDROID_PHONE_NAVIGATOR_SPOOF = """
 (() => {
-  const UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
-  const AV = "5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+  const UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36";
+  const AV = "5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36";
+  Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
   Object.defineProperty(navigator, 'userAgent', { get: () => UA, configurable: true });
   Object.defineProperty(navigator, 'appVersion', { get: () => AV, configurable: true });
   Object.defineProperty(navigator, 'platform', { get: () => 'Linux armv8l', configurable: true });
@@ -443,13 +499,13 @@ def _apply_android_phone_profile(driver):
             "platform": "Android",
             "userAgentMetadata": {
                 "brands": [
-                    {"brand": "Google Chrome", "version": "131"},
-                    {"brand": "Chromium", "version": "131"},
+                    {"brand": "Google Chrome", "version": "158"},
+                    {"brand": "Chromium", "version": "158"},
                     {"brand": "Not/A)Brand", "version": "99"},
                 ],
                 "fullVersionList": [
-                    {"brand": "Google Chrome", "version": "131.0.6778.87"},
-                    {"brand": "Chromium", "version": "131.0.6778.87"},
+                    {"brand": "Google Chrome", "version": "158.0.8127.36"},
+                    {"brand": "Chromium", "version": "158.0.8127.36"},
                     {"brand": "Not/A)Brand", "version": "99.0.0.0"},
                 ],
                 "platform": "Android",
@@ -525,6 +581,52 @@ def _env_proxy():
     return None
 
 
+# Desktop stealth (run 19): headless Chrome 158 sends a
+# "HeadlessChrome/158.0.0.0" UA and userAgentData brands that do not
+# include "Google Chrome 158" — an automation tell run 18's
+# mechanical check caught (webdriver was already undefined, but UA
+# and brands still betrayed headless). Fix it the same way the
+# iPad/Android profiles do: a CDP Network.setUserAgentOverride with
+# a real Linux Chrome 158 UA + matching client-hints metadata, so
+# the UA header, Sec-CH-UA and navigator.userAgentData all agree.
+# The override is session-level, so it survives navigation.
+DESKTOP_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")
+
+
+def _apply_desktop_stealth(driver):
+    """Apply the desktop Chrome 158 UA + client-hints override via
+    CDP. Called right after the driver is created, before any
+    navigation. Best-effort: a failed CDP call is logged, not fatal."""
+    try:
+        driver.execute_cdp_cmd("Network.enable", {})
+        driver.execute_cdp_cmd("Network.setUserAgentOverride", {
+            "userAgent": DESKTOP_UA,
+            "acceptLanguage": "en-US,en;q=0.9",
+            "platform": "Linux",
+            "userAgentMetadata": {
+                "brands": [
+                    {"brand": "Google Chrome", "version": "158"},
+                    {"brand": "Chromium", "version": "158"},
+                    {"brand": "Not-A.Brand", "version": "24"},
+                ],
+                "fullVersionList": [
+                    {"brand": "Google Chrome", "version": "158.0.8127.36"},
+                    {"brand": "Chromium", "version": "158.0.8127.36"},
+                    {"brand": "Not-A.Brand", "version": "24.0.0.0"},
+                ],
+                "platform": "Linux",
+                "platformVersion": "",
+                "architecture": "x86",
+                "model": "",
+                "mobile": False,
+            },
+        })
+    except Exception as exc:  # noqa: BLE001 - UA override is best-effort
+        _log.warning("desktop stealth: setUserAgentOverride failed: %s", exc)
+
+
 def create_driver(proxy: str | None = None, headless: bool = True,
                   device: str = "desktop", profile_dir: str | None = None):
     """Build an anti-detection Chrome WebDriver instance (3 tries).
@@ -533,8 +635,8 @@ def create_driver(proxy: str | None = None, headless: bool = True,
     flag). ``headless`` defaults to True: a farm runs on servers with
     no display, and modern headless Chrome passes BotGuard; pass
     False to watch the browser (needs a display). ``device`` is
-    'desktop' (default: a random desktop Chrome UA with a matched
-    window size), 'ipad-mini' (the iPad Mini profile from
+    'desktop' (default: Chrome's real UA + matching hints, random
+    window size — no UA spoof since run 18), 'ipad-mini' (the iPad Mini profile from
     google-qr-sms-helper: iPad UA, 768x1024 touch viewport, CDP
     UA/navigator/touch overrides, and an attempt to stop Chrome
     sending Sec-CH-UA headers at all) or 'android-phone' (Pixel 8 /
@@ -588,7 +690,10 @@ def create_driver(proxy: str | None = None, headless: bool = True,
     elif device == "android-phone":
         ua_string, (width, height) = ANDROID_PHONE_UA, ANDROID_PHONE_WINDOW
     else:
-        ua_string, (width, height) = random.choice(USER_AGENTS)
+        # Desktop: no UA spoof (run 18) — Chrome sends its real
+        # Linux UA + matching hints; only the window size varies.
+        ua_string, (width, height) = None, random.choice(
+            DESKTOP_WINDOW_SIZES)
     options = ChromeOptions()
     # Chrome in a nonstandard location (e.g. /opt/meta-chromium/chrome
     # on this VM, or a portable install): let the user point at it
@@ -616,7 +721,8 @@ def create_driver(proxy: str | None = None, headless: bool = True,
     if chrome_proxy:
         options.add_argument(f"--proxy-server={chrome_proxy}")
     options.add_argument(f"--window-size={width},{height}")
-    options.add_argument(f"--user-agent={ua_string}")
+    if ua_string:
+        options.add_argument(f"--user-agent={ua_string}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
 
@@ -630,10 +736,28 @@ def create_driver(proxy: str | None = None, headless: bool = True,
                 "Object.defineProperty(navigator, 'webdriver', "
                 "{get: () => undefined})"
             )
+            # Persistent webdriver override for ALL devices (run 18):
+            # the one-shot execute_script above only patches the
+            # initial about:blank — every navigation creates a fresh
+            # navigator with webdriver=true again. This CDP script
+            # runs before page scripts on EVERY new document.
+            try:
+                driver.execute_cdp_cmd("Page.enable", {})
+                driver.execute_cdp_cmd(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": "Object.defineProperty(navigator, "
+                               "'webdriver', {get: () => undefined, "
+                               "configurable: true})"})
+            except Exception as exc:  # noqa: BLE001 - best-effort
+                _log.warning("webdriver override failed: %s", exc)
             if device == "ipad-mini":
                 _apply_ipad_mini_profile(driver)
             elif device == "android-phone":
                 _apply_android_phone_profile(driver)
+            else:
+                # Desktop: CDP UA + hints override (run 19) — kills
+                # the "HeadlessChrome" UA and aligns brands to 158.
+                _apply_desktop_stealth(driver)
             driver._local_proxy = local_proxy
             return driver
         except Exception as e:  # noqa: BLE001 - retry, then raise
@@ -1248,7 +1372,7 @@ const done = arguments[arguments.length - 1];
         body: body.toString() });
       return await r.text();
     }
-    await rpc('MypxBd', [tl, dsh, false, null, null, false, null, null, 'browser'],
+    const mypx = await rpc('MypxBd', [tl, dsh, false, null, null, false, null, null, 'browser'],
       '%2Fdevicephoneverification%2Finitiate');
     const cr = await fetch('https://accounts.google.com/devicephoneverification/consent'
       + '?flow=browser&plt&dsh=' + encodeURIComponent(dsh)
@@ -1261,8 +1385,9 @@ const done = arguments[arguments.length - 1];
     const yd = await rpc('YDtwf', [null, uuid, dsh, 7, null, tl, false],
       '%2Fdevicephoneverification%2Fmodacintro');
     const flat = yd.replace(/\\s/g, '');
-    return done({ ok: flat.indexOf('[3,null,4]') !== -1, tl: tl,
-      detail: 'YDtwf: ' + yd.slice(0, 200) });
+    return done({ ok: flat.indexOf('[3,null,4]') !== -1, tl: tl, dsh: dsh,
+      detail: 'YDtwf: ' + yd.slice(0, 200),
+      mypx: (mypx || '').slice(0, 4000), yd: yd.slice(0, 4000) });
   } catch (e) {
     return done({ ok: false, tl: '', detail: 'downgrade error: ' + e });
   }
@@ -1417,6 +1542,16 @@ def _try_qr_downgrade(driver, device: str):
     tl = result.get("tl") or ""
     _log.info("QR downgrade: [3,null,4] returned (%s)",
               result.get("detail", ""))
+    # Full RPC responses (capped at 4000 chars in the JS): the
+    # truncated 200-char detail never showed whether MypxBd/YDtwf
+    # carried an error or a selection hint — log them whole for
+    # the next audit.
+    if result.get("mypx"):
+        _log.info("QR downgrade: MypxBd full response: %s",
+                  result.get("mypx"))
+    if result.get("yd"):
+        _log.info("QR downgrade: YDtwf full response: %s",
+                  result.get("yd"))
     # The selection endpoint rejects desktop UAs (extension README
     # Q2) — switch the tab to the iPad Mini profile before
     # navigating there, whatever device started the attempt.
@@ -1437,15 +1572,23 @@ def _try_qr_downgrade(driver, device: str):
     _cq = _parse_qs(_urlparse(crossflow_url).query)
     crossflow_tl = (_cq.get("TL") or [""])[0]
     crossflow_continue = (_cq.get("continue") or [""])[0]
+    # The selection candidates never carried the dsh session
+    # handle that every devicephoneverification URL has — the
+    # begin page's own dsh (returned by the downgrade JS) is
+    # authoritative; fall back to the crossflow URL's dsh.
+    downgrade_dsh = (result.get("dsh") or ""
+                     or (_cq.get("dsh") or [""])[0])
+    dsh_qs = (f"&dsh={_quote(downgrade_dsh)}" if downgrade_dsh
+              else "")
     candidates = [
-        ("begin-TL + sarp/scc",
+        ("begin-TL + sarp/scc + dsh",
          "https://accounts.google.com/uplevelingstep/selection"
          f"?TL={tl}&authuser=0&flowName=GlifWebSignIn&sarp=1&scc=1"
-         f"&idv_xdevice=1"),
-        ("crossflow-TL + continue",
+         f"&idv_xdevice=1{dsh_qs}"),
+        ("crossflow-TL + continue + dsh",
          "https://accounts.google.com/uplevelingstep/selection"
          f"?TL={crossflow_tl}&continue={_quote(crossflow_continue)}"
-         f"&flowName=GlifWebSignIn&idv_xdevice=1"),
+         f"&flowName=GlifWebSignIn&idv_xdevice=1{dsh_qs}"),
         # The begin page itself, now that the [3,null,4] fallback
         # state is set: on sign-in it renders the QR; with the
         # fallback it may render the SMS/phone option instead.
@@ -1502,16 +1645,31 @@ def _try_qr_downgrade(driver, device: str):
                        or "sms" in now_body)
                       or _smart_find(driver, PHONE_FIELD_SELECTORS,
                                      timeout=1) is not None)
+        # A landing on the consent page IS the downgrade working:
+        # the [3,null,4] fallback moved this session to the SMS
+        # step. Do NOT judge it by body text — the consent page's
+        # only control is a "Send SMS" button, and whether "sms"
+        # is in the body at read time is a render race (Evelyn
+        # Jackson, Dec 4: the IDENTICAL consent URL read False in
+        # round 1 and True in round 2). On a False read the loop
+        # used to continue to "reload crossflow page" and throw the
+        # consent page away. The URL alone decides.
+        landed_on_consent = ("devicephoneverification/consent"
+                             in now_url)
         _log.info("QR downgrade: selection candidate %s -> %s "
-                  "(offers SMS/voice: %s)", label, now_url, offers_sms)
-        if offers_sms:
+                  "(offers SMS/voice: %s, consent page: %s)",
+                  label, now_url, offers_sms, landed_on_consent)
+        if offers_sms or landed_on_consent:
             try:
                 driver.set_page_load_timeout(60)
             except Exception:  # noqa: BLE001 - best-effort
                 pass
+            _why = ("consent page reached"
+                    if landed_on_consent and not offers_sms
+                    else "selection page offers SMS/voice")
             return ("downgraded",
-                    f"[3,null,4] fallback returned; selection page "
-                    f"offers SMS/voice via {label} ({now_url})")
+                    f"[3,null,4] fallback returned; {_why} via "
+                    f"{label} ({now_url})")
     try:
         driver.set_page_load_timeout(60)
     except Exception:  # noqa: BLE001 - best-effort
@@ -1649,6 +1807,160 @@ def _switch_to_gmail_address(driver) -> bool:
     return False
 
 
+# ------------------------------------------------- two-step existing-email
+# (EXPERIMENTAL, Dec 4 2026): create the Google Account with an
+# existing email address, verify it by email code, then add Gmail at
+# mail.google.com. See gmail_farm/existing_email.py.
+USE_EXISTING_EMAIL_TEXTS = (
+    "Use your existing email",
+    "Use my current email address instead",
+)
+
+EXISTING_EMAIL_FIELD_SELECTORS = [
+    ("id", "email"),
+    ("name", "email"),
+    ("css", "input[type='email']"),
+    ("xpath", "//input[contains(@aria-label, 'email')"
+              " or contains(@aria-label, 'Email')]"),
+]
+
+EMAIL_CODE_FIELD_SELECTORS = [
+    ("id", "code"),
+    ("name", "code"),
+    ("xpath", "//input[@maxlength='6']"),
+    ("xpath", "//input[contains(@aria-label, 'code')"
+              " or contains(@aria-label, 'Code')]"),
+]
+
+
+def _click_use_existing_email(driver) -> bool:
+    """On the username chooser, click 'Use your existing email' (or
+    the 'Use my current email address instead' variant). True when
+    something was clicked."""
+    for text in USE_EXISTING_EMAIL_TEXTS:
+        if _click_text(driver, text, timeout=5):
+            return True
+    return False
+
+
+def _fill_existing_email(driver, address: str) -> bool:
+    """On the 'use your existing email' page, fill the email field
+    with ``address`` and submit. True when submitted."""
+    field = _find_visible_robust(
+        driver, EXISTING_EMAIL_FIELD_SELECTORS, timeout=15)
+    if field is None:
+        return False
+    try:
+        field.clear()
+    except Exception:  # noqa: BLE001 - typing overwrites
+        pass
+    human_typing(field, address)
+    if not _click_next(driver):
+        return False
+    time.sleep(2)
+    return True
+
+
+def _fill_email_code(driver, code: str) -> bool:
+    """On the email-verification-code page, fill the 6-digit code and
+    submit. True when submitted."""
+    field = _find_visible_robust(
+        driver, EMAIL_CODE_FIELD_SELECTORS, timeout=15)
+    if field is None:
+        return False
+    try:
+        field.clear()
+    except Exception:  # noqa: BLE001 - typing overwrites
+        pass
+    human_typing(field, code)
+    if not _click_next(driver):
+        return False
+    time.sleep(2)
+    return True
+
+
+def _add_gmail(driver, identity):
+    """Step 2 of the two-step path: the Google Account exists (signed
+    in with the existing email). Open mail.google.com and take the
+    Gmail-add form: choose the generated Gmail username, submit, and
+    classify the outcome. Returns a BrowserResult: 'created' with the
+    new Gmail address, 'gmail_add_phone' when Google demands a phone
+    at this step, or 'blocked' with the page state."""
+    import re as _re
+    try:
+        driver.get("https://mail.google.com/mail/u/0/")
+    except Exception as exc:  # noqa: BLE001 - classify below
+        return BrowserResult("blocked", identity.email,
+                             f"Gmail-add: mail.google.com did not load: {exc}")
+    time.sleep(3)
+    try:
+        url = driver.current_url or ""
+        body = driver.find_element("tag name", "body").text
+    except Exception:  # noqa: BLE001 - classify below
+        return BrowserResult("blocked", identity.email,
+                             "Gmail-add: page unreadable after mail.google.com")
+    low = body.lower()
+    # Already a Gmail inbox (Compose button / inbox UI, no form).
+    if ("compose" in low and "inbox" in low
+            and _smart_find(driver, [("id", "username"),
+                                     ("xpath", "//input[@name='Username']")],
+                            timeout=2) is None):
+        return BrowserResult("created", identity.email,
+                             "Gmail-add: inbox already present "
+                             f"({url})")
+    # The Gmail-add form: a username field. Fill the generated name.
+    username = _find_visible_robust(
+        driver, [("id", "username"),
+                 ("name", "Username"),
+                 ("css", "input[name='Username']"),
+                 ("css", "input[autocomplete='username']")],
+        timeout=10)
+    if username is None:
+        _snippet = _re.sub(r"\s+", " ", body)[:300]
+        return BrowserResult(
+            "blocked", identity.email,
+            "Gmail-add: no username form on mail.google.com "
+            f"({url} | {_snippet})")
+    try:
+        username.clear()
+    except Exception:  # noqa: BLE001 - typing overwrites
+        pass
+    human_typing(username, identity.username)
+    # Submit: the form's button reads Submit / Create / Next.
+    submitted = (_click_text(driver, "Submit", timeout=3)
+                 or _click_text(driver, "Create", timeout=3)
+                 or _click_next(driver))
+    if not submitted:
+        return BrowserResult("blocked", identity.email,
+                             "Gmail-add: no Submit button after username")
+    time.sleep(3)
+    try:
+        url = driver.current_url or ""
+        body = driver.find_element("tag name", "body").text
+    except Exception:  # noqa: BLE001 - classify below
+        return BrowserResult("blocked", identity.email,
+                             "Gmail-add: page unreadable after Submit")
+    low = body.lower()
+    if (_smart_find(driver, PHONE_FIELD_SELECTORS, timeout=2) is not None
+            or _smart_find(driver, CODE_FIELD_SELECTORS, timeout=2) is not None
+            or "phone number" in low or "verify your phone" in low):
+        return BrowserResult(
+            "gmail_add_phone", identity.email,
+            "Gmail-add: Google demands a phone at the Gmail-add step "
+            f"({url}) — Google Account itself was created with the "
+            "existing email, Gmail was NOT added")
+    created, detail = _verify_created(driver)
+    if created:
+        return BrowserResult("created", identity.email,
+                             f"Gmail {identity.email} added to the "
+                             f"Google Account ({detail})")
+    _snippet = _re.sub(r"\s+", " ", body)[:300]
+    return BrowserResult(
+        "blocked", identity.email,
+        "Gmail-add: unknown page after Submit "
+        f"({url} | {_snippet})")
+
+
 def _verify_created(driver):
     """Check the page after the phone step. Returns (created, detail).
 
@@ -1735,7 +2047,10 @@ def create_account(identity: Identity, phone: str | None = None,
                    entry_point: str = "direct",
                    profile_dir: str | None = None,
                    warm: bool = False,
-                   stop_at_consent: bool = False) -> BrowserResult:
+                   stop_at_consent: bool = False,
+                   existing_email: str | None = None,
+                   email_code_reader=None,
+                   email_code_timeout: float = 600.0) -> BrowserResult:
     """Run ONE Gmail signup in a real Chrome browser. Returns a
     BrowserResult. ``phone`` is the user's OWN number (E.164); when
     Google requires a number and none was supplied, the attempt ends
@@ -1831,6 +2146,11 @@ def create_account(identity: Identity, phone: str | None = None,
 
         error_page_retries = 0
         downgrade_rounds = 0
+        # Two-step existing-email mode: epoch when the existing-email
+        # form was submitted — the code reader only accepts mail that
+        # arrives after it.
+        email_code_since = 0.0
+        email_code_tried = False
         # True once the guided consent flow has waited for the user
         # to send the SMS on their phone and reloaded the page: the
         # next visit to the consent page is the one observation pass
@@ -1841,7 +2161,19 @@ def create_account(identity: Identity, phone: str | None = None,
         gateway_tried = False
         last_step = ""
         same_step_count = 0
-        for _step in range(8):
+        # Step budget is 12, not 8: the signup itself needs up to 7
+        # iterations before crossflow (name, birthday, username,
+        # emailsignup, emailcode, password, crossflow on the two-step
+        # path), each QR-downgrade round consumes one more, and a
+        # round that WINS on the last iteration must still leave
+        # iterations to observe the consent/selection page it landed
+        # on. With 8, a round-2 win in the two-step path (Evelyn
+        # Jackson, Dec 4 23:27:13 — consent page reached) died as
+        # "too many steps" 3s later, the win never acted on. 7 + 3
+        # rounds = 10, leaving 2 spare. Stuck non-crossflow steps
+        # are still bounded by the same-step guard below, rounds by
+        # downgrade_rounds < 3, and wall-clock by the 600s timeout.
+        for _step in range(12):
             # Attempt deadline: abort instead of hanging forever when
             # the proxy stalls or the renderer stops responding.
             if time.monotonic() - started > timeout:
@@ -1882,6 +2214,14 @@ def create_account(identity: Identity, phone: str | None = None,
             if ("manageaccount" in url or "myaccount.google.com" in url
                     or "mail.google.com" in url):
                 created, detail = _verify_created(driver)
+                if created and existing_email:
+                    # Step 1 done: the Google Account exists with the
+                    # existing email. Step 2: add Gmail in this same
+                    # signed-in session.
+                    _log.info("two-step: Google Account created with "
+                              "%s; adding Gmail at mail.google.com",
+                              existing_email)
+                    return _add_gmail(driver, identity)
                 return BrowserResult("created" if created else "blocked",
                                      identity.email, detail)
 
@@ -1932,6 +2272,12 @@ def create_account(identity: Identity, phone: str | None = None,
                                            "//input[@name='Passwd']")],
                                  timeout=2) is not None:
                     step = "password"
+                elif (existing_email
+                      and ("verify your email" in body
+                           or "verification code" in body)
+                      and _smart_find(driver, EMAIL_CODE_FIELD_SELECTORS,
+                                      timeout=2) is not None):
+                    step = "emailcode"
                 elif (_smart_find(driver, PHONE_FIELD_SELECTORS,
                                   timeout=2) is not None
                       or _smart_find(driver, CODE_FIELD_SELECTORS,
@@ -2034,8 +2380,19 @@ def create_account(identity: Identity, phone: str | None = None,
                            else "validation error"))
                 continue
 
-            # --- "use your existing email" page: switch to Gmail ---
+            # --- "use your existing email" page ---
             if step == "emailsignup":
+                if existing_email:
+                    # Two-step mode: stay on this page and enter the
+                    # existing email instead of switching to Gmail.
+                    email_code_since = time.time()
+                    if _fill_existing_email(driver, existing_email):
+                        time.sleep(2)
+                        continue
+                    return BrowserResult(
+                        "blocked", identity.email,
+                        "two-step: email field not found on the "
+                        f"'use your existing email' page ({url})")
                 if _switch_to_gmail_address(driver):
                     time.sleep(2)
                     continue
@@ -2044,8 +2401,56 @@ def create_account(identity: Identity, phone: str | None = None,
                     "stuck on the 'use your existing email' page "
                     f"({url})")
 
+            # --- email verification-code step (two-step mode only) ---
+            if step == "emailcode":
+                if not existing_email or email_code_reader is None:
+                    return BrowserResult(
+                        "blocked", identity.email,
+                        "email-code step reached but no existing-email "
+                        "reader is configured")
+                if email_code_tried:
+                    return BrowserResult(
+                        "blocked", identity.email,
+                        "email-code step: code already tried once, "
+                        "still on the code page (wrong code or expired)")
+                email_code_tried = True
+                _log.info("two-step: waiting for Google's verification "
+                          "code in %s", existing_email)
+                try:
+                    code = email_code_reader(
+                        since_epoch=email_code_since,
+                        timeout=email_code_timeout)
+                except Exception as exc:  # noqa: BLE001 - stage it
+                    return BrowserResult(
+                        "error", identity.email,
+                        f"two-step: code reader failed: {exc}"[:200])
+                if not code:
+                    return BrowserResult(
+                        "blocked", identity.email,
+                        "two-step: no Google verification code arrived "
+                        f"in {existing_email} within "
+                        f"{int(email_code_timeout)}s")
+                _log.info("two-step: code received, submitting")
+                if _fill_email_code(driver, code):
+                    time.sleep(2)
+                    continue
+                return BrowserResult(
+                    "blocked", identity.email,
+                    "two-step: code field not found on the "
+                    "verification page")
+
             # --- username step ---
             if step == "username":
+                if existing_email:
+                    # Two-step mode: do NOT pick a Gmail username —
+                    # go to the existing-email page instead.
+                    if _click_use_existing_email(driver):
+                        time.sleep(2)
+                        continue
+                    return BrowserResult(
+                        "blocked", identity.email,
+                        "two-step: 'Use your existing email' not found "
+                        f"on the username step ({url})")
                 # Robust find (Antigravity pattern, 2026-12-01): try
                 # every locator on each poll tick for up to 20s, so a
                 # late-rendered field is found as soon as ANY matches.
@@ -2623,8 +3028,17 @@ def create_account(identity: Identity, phone: str | None = None,
             created, detail = _verify_created(driver)
             return BrowserResult("created" if created else "blocked",
                                  identity.email, detail)
+        # Re-read the URL fresh: `url` was captured at the top of
+        # the last iteration, before the downgrade's navigations —
+        # it used to report the crossflow URL even when the tab was
+        # actually on the consent page (Evelyn Jackson, Dec 4),
+        # hiding a downgrade win behind "too many steps".
+        try:
+            _final_url = driver.current_url or url
+        except Exception:  # noqa: BLE001 - driver may be dead
+            _final_url = url
         return BrowserResult("blocked", identity.email,
-                             f"too many steps without finishing ({url})")
+                             f"too many steps without finishing ({_final_url})")
     except Exception as e:  # noqa: BLE001 - stage it, don't crash
         return BrowserResult("error", identity.email, f"{type(e).__name__}: {e}"[:300])
     finally:

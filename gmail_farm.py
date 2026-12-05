@@ -422,6 +422,39 @@ def main(argv: list[str] | None = None) -> int:
                             backoff_base=cfg.backoff_base, proxy=cfg.proxy)
         flow = SignupFlow(client)
 
+    # Two-step existing-email mode: resolve the inbox (pop from the
+    # cock.li pool when --existing-email pool) and build the IMAP
+    # code reader. The pool pop marks the inbox spent in pool.json —
+    # it happens once per run, before the first attempt.
+    existing_email = ""
+    email_code_reader = None
+    if cfg.browser and cfg.existing_email:
+        from gmail_farm.existing_email import (
+            CockLiCodeReader, lookup_password, pop_pool_inbox)
+        existing_email = cfg.existing_email
+        if existing_email == "pool":
+            try:
+                existing_email, _pw = pop_pool_inbox()
+            except RuntimeError as exc:
+                print(f"existing-email mode: {exc}", file=sys.stderr)
+                return 1
+            password = _pw
+        else:
+            password = lookup_password(
+                os.path.expanduser("~/workspace/cockli-test/pool.json"),
+                existing_email) or os.environ.get(
+                    "GMAIL_FARM_EXISTING_EMAIL_PASSWORD", "")
+            if not password:
+                print("existing-email mode: no password for "
+                      f"{existing_email} in the pool file and "
+                      "GMAIL_FARM_EXISTING_EMAIL_PASSWORD is unset",
+                      file=sys.stderr)
+                return 1
+        email_code_reader = CockLiCodeReader(
+            existing_email, password, log=logger.info).wait_code
+        logger.info("two-step existing-email mode: %s (code via IMAP)",
+                    existing_email)
+
     attempted = 0
     created = 0
     consecutive_failures = 0
@@ -464,7 +497,10 @@ def main(argv: list[str] | None = None) -> int:
                         entry_point=cfg.entry_point,
                         profile_dir=cfg.profile_dir or None,
                         warm=cfg.warm,
-                        stop_at_consent=stop_at_consent)
+                        stop_at_consent=stop_at_consent,
+                        existing_email=existing_email or None,
+                        email_code_reader=email_code_reader,
+                        email_code_timeout=cfg.email_code_timeout)
                     # BrowserResult has no http_status / created flag;
                     # normalize to the HTTP result shape.
                     stage = result.stage

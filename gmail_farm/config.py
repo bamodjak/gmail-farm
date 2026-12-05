@@ -135,9 +135,11 @@ class Config:
     device: str = "desktop"
     # Bulk path (browser route only): alternative signup entry point
     # ('direct' default, or 'youtube' / 'drive' / 'photos' /
-    # 'cloud-console' / 'play' / 'aistudio') — start the signup
-    # from a Google service instead of the direct URL (ytgm).
-    # 'direct' is the plain signup URL.
+    # 'cloud-console' / 'play' / 'aistudio' / 'chromesync') — start
+    # the signup from a Google service instead of the direct URL
+    # (ytgm). 'direct' is the plain signup URL. 'chromesync' is
+    # chrome://settings/syncSetup -> "Turn on sync" (run 23,
+    # drfone single-source claim it omits the phone prompt).
     entry_point: str = "direct"
     # Persistent Chrome profile directory (browser route only):
     # when set, cookies/history survive across attempts so the
@@ -148,6 +150,20 @@ class Config:
     # ytgm-style warm-up pass (Google searches, YouTube, Maps, News)
     # in the persistent profile. Only meaningful with --profile-dir.
     warm: bool = False
+    # Two-step existing-email mode (browser route only, EXPERIMENTAL
+    # Dec 4 2026): create the Google Account with an existing email
+    # address instead of a Gmail address, verify it by the code
+    # Google sends to that inbox, then add Gmail at mail.google.com.
+    # Value is an address, or "pool" to pop the next unused inbox
+    # from ~/workspace/cockli-test/pool.json. Empty = off (normal
+    # Gmail signup). See gmail_farm/existing_email.py.
+    existing_email: str = ""
+    # Seconds to wait for Google's email verification code in the
+    # two-step mode. Was 180 until Dec 5 2026: run 29's code mail took
+    # ~10 min to become IMAP-visible in cock.li (SMTP-accepted 02:10,
+    # IMAP-visible 02:20), so 180s timed out on a mail that HAD been
+    # sent. Default 600.
+    email_code_timeout: float = 600.0
 
     def validate(self) -> None:
         """Raise ValueError on any invalid setting."""
@@ -159,8 +175,8 @@ class Config:
             raise ValueError("--max-retries must be >= 0")
         if self.password_length < 8 or self.password_length > 100:
             raise ValueError("--password-length must be between 8 and 100")
-        if not (1900 <= self.birth_year_min <= self.birth_year_max <= 2010):
-            raise ValueError("birth years must satisfy 1900 <= min <= max <= 2010")
+        if not (1900 <= self.birth_year_min <= self.birth_year_max <= 2013):
+            raise ValueError("birth years must satisfy 1900 <= min <= max <= 2013")
         if self.timeout <= 0:
             raise ValueError("--timeout must be > 0")
         if self.max_consecutive_failures < 0:
@@ -187,15 +203,23 @@ class Config:
         if self.device != "desktop" and not self.browser:
             raise ValueError("--device only applies with --browser")
         if self.entry_point not in ("direct", "youtube", "drive", "photos",
-                                   "cloud-console", "play", "aistudio"):
+                                   "cloud-console", "play", "aistudio",
+                                   "chromesync"):
             raise ValueError("--entry-point must be direct, youtube, drive, "
-                             "photos, cloud-console, play or aistudio")
+                             "photos, cloud-console, play, aistudio or "
+                             "chromesync")
         if self.entry_point != "direct" and not self.browser:
             raise ValueError("--entry-point only applies with --browser")
         if self.profile_dir and not self.browser:
             raise ValueError("--profile-dir only applies with --browser")
         if self.warm and not self.browser:
             raise ValueError("--warm only applies with --browser")
+        if self.existing_email and not self.browser:
+            raise ValueError("--existing-email only applies with --browser")
+        if self.existing_email and self.existing_email != "pool" \
+                and "@" not in self.existing_email:
+            raise ValueError(
+                "--existing-email must be an email address or 'pool'")
         if self.stage_filter and not self.list_accounts:
             raise ValueError("--stage only applies with --list")
 
@@ -309,14 +333,17 @@ def build_config(argv: list[str] | None = None) -> Config:
                    "[default: desktop]")
     p.add_argument("--entry-point",
                    choices=["direct", "youtube", "drive", "photos",
-                            "cloud-console", "play", "aistudio"],
+                            "cloud-console", "play", "aistudio",
+                            "chromesync"],
                    default=os.environ.get("GMAIL_FARM_ENTRY_POINT", "direct"),
                    help="browser signup entry point (browser route "
                    "only): start from a Google service instead of the "
                    "direct signup URL — youtube, drive or photos "
                    "(ytgm), cloud-console (the google-qr-sms-helper "
                    "entry point, untested for signup), play (Play "
-                   "Store web), aistudio (AI Studio) [default: direct]")
+                   "Store web), aistudio (AI Studio), chromesync "
+                   "(chrome://settings/syncSetup -> Turn on sync) "
+                   "[default: direct]")
     p.add_argument("--profile-dir", default=os.environ.get("GMAIL_FARM_PROFILE_DIR", ""),
                    help="persistent Chrome profile directory (browser "
                    "route only): cookies/history survive across "
@@ -327,6 +354,19 @@ def build_config(argv: list[str] | None = None) -> Config:
                    "route only): Google searches, YouTube, Maps, News "
                    "in the persistent profile (ytgm); only meaningful "
                    "with --profile-dir")
+    p.add_argument("--existing-email",
+                   default=os.environ.get("GMAIL_FARM_EXISTING_EMAIL", ""),
+                   help="two-step mode: existing email address to create "
+                   "the Google Account with, verified by email code, "
+                   "then add Gmail at mail.google.com; 'pool' pops the "
+                   "next unused cock.li inbox (browser route only)")
+    p.add_argument("--email-code-timeout", type=float,
+                   default=float(os.environ.get(
+                       "GMAIL_FARM_EMAIL_CODE_TIMEOUT", "600")),
+                   help="two-step mode: seconds to wait for Google's "
+                   "email verification code in the existing inbox "
+                   "[default: 600] (180 was too short: cock.li took "
+                   "~10 min to surface the mail in run 29)")
     p.add_argument("--version", action="version", version="gmail-farm 1.0.0")
 
     args = p.parse_args(argv)
@@ -407,6 +447,8 @@ def build_config(argv: list[str] | None = None) -> Config:
         entry_point=args.entry_point,
         profile_dir=args.profile_dir,
         warm=args.warm,
+        existing_email=args.existing_email,
+        email_code_timeout=args.email_code_timeout,
     )
     cfg.validate()
     return cfg
