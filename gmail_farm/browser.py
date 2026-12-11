@@ -931,6 +931,13 @@ class BrowserResult:
     # issued at the QR wall. "" until a variant fires; the probe
     # verdict records this, not the variants requested.
     skipvpage_fired: str = ""
+    # Step 1 of the two-step path verified complete (run 523): the
+    # Google Account exists with the existing email. Set on the
+    # _add_gmail return path so the caller records the anchor even
+    # when Gmail-add ends blocked/error -- otherwise the account is
+    # lost (filed under a Gmail name that does not exist, inbox left
+    # unmarked though spent).
+    step1_done: bool = False
 
 
 def _require_selenium():
@@ -3365,17 +3372,20 @@ def _add_gmail(driver, identity, email_code_reader=None,
     # add-Gmail entry for this account (H2). Probe myaccount first:
     # a sign-in page there proves H1; the account page proves H2.
     _log.info("Gmail-add: post-step-1 landing %s", driver.current_url)
-    try:
-        # Run 140: hl=en on both entries (run 139 P0). The bare
-        # mail.google.com host (not /mail/u/0/, the inbox route for
-        # accounts that already have Gmail) is the add-Gmail entry
-        # per answer/76194; hl pins the page language so the
-        # English markers below are authoritative.
-        driver.get(_with_hl("https://myaccount.google.com/", "en"))
-    except Exception as exc:  # noqa: BLE001 - classify below
+    # Run 140: hl=en on both entries (run 139 P0). The bare
+    # mail.google.com host (not /mail/u/0/, the inbox route for
+    # accounts that already have Gmail) is the add-Gmail entry
+    # per answer/76194; hl pins the page language so the
+    # English markers below are authoritative.
+    # H3 (run 523): navigate via _load_page(tries=3) -- a raw
+    # driver.get() on a flaky-egress error page became "blocked: no
+    # username form" instead of a retry. This is step 2 of the
+    # staged test, the untested half.
+    if not _load_page(driver, _with_hl(
+            "https://myaccount.google.com/", "en"), tries=3):
         return BrowserResult("blocked", identity.email,
-                             f"Gmail-add: myaccount.google.com did not "
-                             f"load: {exc}")
+                             "Gmail-add: myaccount.google.com did not "
+                             "load (error page after retries)")
     time.sleep(3)
     try:
         acct_url = driver.current_url or ""
@@ -3398,11 +3408,13 @@ def _add_gmail(driver, identity, email_code_reader=None,
             f"myaccount.google.com did not show the account dashboard ({acct_url}); "
             "mail.google.com cannot see the account. Next: sign in "
             "with the anchor credentials before mail.google.com")
-    try:
-        driver.get("https://mail.google.com/?hl=en")
-    except Exception as exc:  # noqa: BLE001 - classify below
+    # H3 (run 523): same _load_page retry as the myaccount probe
+    # above -- a flaky-egress error page must retry, not block.
+    if not _load_page(driver, "https://mail.google.com/?hl=en",
+                      tries=3):
         return BrowserResult("blocked", identity.email,
-                             f"Gmail-add: mail.google.com did not load: {exc}")
+                             "Gmail-add: mail.google.com did not load "
+                             "(error page after retries)")
     time.sleep(3)
     try:
         url = driver.current_url or ""
@@ -5497,12 +5509,18 @@ def create_account(identity: Identity, phone: str | None = None,
                     # Gmail-add code is requested at Submit, so the
                     # branch uses time.time() (reusing the step-1
                     # code time could re-read the step-1 code mail).
-                    return _add_gmail(
+                    # Run 523: step 1 is verified complete here
+                    # (_verify_created passed above); carry that on
+                    # the result so the caller records the anchor
+                    # even if Gmail-add ends blocked/error.
+                    _add_result = _add_gmail(
                         driver, identity,
                         email_code_reader=email_code_reader,
                         anchor_email=existing_email or None,
                         timeout=timeout, started=started,
                         email_code_timeout=email_code_timeout)
+                    _add_result.step1_done = True
+                    return _add_result
                 return _sp_result(_claim_created(driver, identity,
                                       "account home reached",
                                       gate=(created, detail)))

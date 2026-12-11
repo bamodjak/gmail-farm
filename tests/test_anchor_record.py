@@ -168,3 +168,55 @@ def test_record_anchor_account_marks_inbox():
         gmail_farm_cli._mark_anchor_inbox_spent = orig
     assert calls == [ANCHOR]
     assert rec["email"] == ANCHOR
+
+
+# --- Run 523: anchor loss on blocked/error Gmail-add after step 1 ---
+
+def test_blocked_after_step1_records_anchor():
+    """A blocked Gmail-add after verified step-1 success must leave
+    the anchor recorded under its real login -- otherwise the Google
+    Account is lost (filed under a Gmail name that does not exist)."""
+    store = _FakeStore()
+    _maybe_record_anchor_row(
+        store, _Identity(), "blocked",
+        "Gmail-add: no username form", ANCHOR, step1_done=True)
+    assert len(store.rows) == 1
+    assert store.rows[0]["email"] == ANCHOR
+    assert store.rows[0]["created"] is False
+
+
+def test_error_after_step1_records_anchor_and_marks(tmp_path):
+    """Same for stage error; the inbox must be marked spent so a
+    later pool run does not pop it again as fresh."""
+    calls = []
+    orig = gmail_farm_cli._mark_anchor_inbox_spent
+    gmail_farm_cli._mark_anchor_inbox_spent = (
+        lambda e, pool_path=None: calls.append(e))
+    try:
+        store = _FakeStore()
+        _maybe_record_anchor_row(
+            store, _Identity(), "error",
+            "Gmail-add: code reader failed", ANCHOR, step1_done=True)
+    finally:
+        gmail_farm_cli._mark_anchor_inbox_spent = orig
+    assert len(store.rows) == 1
+    assert store.rows[0]["email"] == ANCHOR
+    assert calls == [ANCHOR]
+
+
+def test_created_after_step1_records_nothing():
+    """step1_done must NOT double-record a created outcome: the
+    created path records and marks itself."""
+    calls = []
+    orig = gmail_farm_cli._mark_anchor_inbox_spent
+    gmail_farm_cli._mark_anchor_inbox_spent = (
+        lambda e, pool_path=None: calls.append(e))
+    try:
+        store = _FakeStore()
+        _maybe_record_anchor_row(
+            store, _Identity(), "created", "created", ANCHOR,
+            step1_done=True)
+    finally:
+        gmail_farm_cli._mark_anchor_inbox_spent = orig
+    assert store.rows == []
+    assert calls == []

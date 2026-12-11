@@ -144,7 +144,7 @@ def _record_anchor_account(store, identity, existing_email: str) -> dict:
 
 def _maybe_record_anchor_row(store, identity, stage, detail,
                              existing_email, anchor_create=False,
-                             sign_in_as=False) -> None:
+                             sign_in_as=False, step1_done=False) -> None:
     """Run 140 (P0 step 3): on a gmail_add_phone outcome in two-step
     mode, record the anchor under its REAL login (the existing email)
     so the 7-day follow-on can recover it. Before this fix the row
@@ -155,10 +155,19 @@ def _maybe_record_anchor_row(store, identity, stage, detail,
     identity); the existing email is only the login. created=false
     (stage != "created"). Never in anchor-create/B1 mode: those
     paths record the anchor themselves and never produce
-    gmail_add_phone."""
-    if stage != "gmail_add_phone" or not existing_email:
+    gmail_add_phone.
+
+    Run 523: also fires when step1_done is true and the stage is not
+    created -- a blocked/error Gmail-add after verified step-1
+    success leaves the same real account behind, and the same anchor
+    row + inbox-spent mark apply. Never fires on created: the created
+    path records and marks itself."""
+    if not existing_email:
         return
     if anchor_create or sign_in_as:
+        return
+    if stage != "gmail_add_phone" and not (step1_done
+                                           and stage != "created"):
         return
     store.record(identity, stage, detail, 0, email=existing_email)
     # D1 (run 516): gmail_add_phone means step 1 succeeded and the
@@ -987,10 +996,13 @@ def main(argv: list[str] | None = None) -> int:
                         logger.info("handoff written: %s", handoff_path)
                 # Run 140: a phone-demanded Gmail-add must leave the
                 # anchor recoverable under its real login.
+                # Run 523: same for a blocked/error Gmail-add after
+                # verified step-1 success (result.step1_done).
                 _maybe_record_anchor_row(
                     store, identity, stage, detail, existing_email,
                     anchor_create=cfg.anchor_create,
-                    sign_in_as=bool(cfg.sign_in_as))
+                    sign_in_as=bool(cfg.sign_in_as),
+                    step1_done=getattr(result, "step1_done", False))
                 logger.info("[%d] stage=%s verified=%s verdict=%s detail=%s",
                             attempted, stage, verified, verify_verdict,
                             detail)
