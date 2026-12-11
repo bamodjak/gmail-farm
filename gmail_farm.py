@@ -283,8 +283,16 @@ def run_setup_check() -> int:
     else:
         try:
             from webdriver_manager.chrome import ChromeDriverManager
+            from gmail_farm.browser import _version_number
+            # Pin to the installed Chrome version (run 515): a bare
+            # ChromeDriverManager() resolves LATEST stable, which
+            # mismatches a pinned chrome-for-testing binary.
+            chrome_ver = (_version_number(_chrome_version(chrome_path))
+                          if chrome_path else "")
+            manager = (ChromeDriverManager(driver_version=chrome_ver)
+                       if chrome_ver else ChromeDriverManager())
             with contextlib.redirect_stdout(io.StringIO()):
-                driver_path = ChromeDriverManager().install()
+                driver_path = manager.install()
             if os.path.isfile(driver_path):
                 print(f"ChromeDriver — OK: {driver_path}")
             else:
@@ -763,7 +771,8 @@ def main(argv: list[str] | None = None) -> int:
                         password_length=cfg.password_length,
                         birth_year_min=cfg.birth_year_min,
                         birth_year_max=cfg.birth_year_max,
-                        origin=cfg.identity_origin)
+                        origin=cfg.identity_origin,
+                        skipvpage=cfg.skipvpage)
                     stage = result.stage
                     detail = result.detail
                     http_status = 0
@@ -801,7 +810,8 @@ def main(argv: list[str] | None = None) -> int:
                         proxy_mode=cfg.proxy_mode,
                         password_length=cfg.password_length,
                         birth_year_min=cfg.birth_year_min,
-                        birth_year_max=cfg.birth_year_max)
+                        birth_year_max=cfg.birth_year_max,
+                        skipvpage=cfg.skipvpage)
                     # BrowserResult has no http_status / created flag;
                     # normalize to the HTTP result shape.
                     stage = result.stage
@@ -844,6 +854,32 @@ def main(argv: list[str] | None = None) -> int:
                 if was_created:
                     created += 1
                     consecutive_failures = 0
+                    # G10 (run 506, Dec 11 2026): explicit-address
+                    # mode never marked the inbox spent, so a later
+                    # `pool` run could pop the same inbox again.
+                    # Pool mode marks at pop time (pop_pool_inbox);
+                    # sign-in-as mode must NOT mark (the existing
+                    # email is the anchor login, not a spent inbox).
+                    # Mark only an explicit --existing-email address,
+                    # only on a created result — a failed attempt
+                    # leaves the inbox reusable. Bookkeeping must
+                    # never fail a created account: log and continue.
+                    if (cfg.browser and cfg.existing_email
+                            and cfg.existing_email != "pool"
+                            and existing_email):
+                        try:
+                            from gmail_farm.existing_email import (
+                                DEFAULT_POOL_PATH, mark_pool_inbox)
+                            marked = mark_pool_inbox(
+                                DEFAULT_POOL_PATH, existing_email)
+                        except Exception:  # noqa: BLE001 - bookkeeping only
+                            logger.exception(
+                                "[%d] could not mark explicit inbox %s "
+                                "spent", attempted, existing_email)
+                        else:
+                            logger.info(
+                                "[%d] explicit inbox %s marked spent: %s",
+                                attempted, existing_email, marked)
                 else:
                     consecutive_failures += 1
                 # Run 146 (run-135 §8): a created claim is not trusted
