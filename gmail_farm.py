@@ -41,6 +41,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import io
+import json
 import logging
 import os
 import random
@@ -51,10 +52,11 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 
 from gmail_farm.config import build_config
-from gmail_farm.identities import generate_identity
+from gmail_farm.handoff import should_write_handoff, write_handoff
+from gmail_farm.identities import Identity, generate_identity
 from gmail_farm.logging_setup import setup_logging
 from gmail_farm.storage import AccountStore, read_records
 
@@ -71,9 +73,64 @@ except ImportError:
 # HttpClient / SignupFlow are imported lazily inside main() (HTTP path
 # only) so the --browser route and --help work without curl_cffi.
 
+# Three-gate guard (guard v2, run 298): imported at module level so
+# tests can monkeypatch gmail_farm.enforce_gates. The fallback blocks
+# attempt modes when guard_gates.py is missing (fail-closed); --check /
+# --list / --export return before the guard is called, so they keep
+# working without it. Replaces the v1 floor-only guard (run 264):
+# enforce_gates() also machine-checks the Dec 5 boundary (gate A)
+# and Bachir's HOLD, which the floor guard never encoded.
+try:
+    from guard_gates import enforce_gates
+except ImportError:  # pragma: no cover - guard module ships in repo
+    def enforce_gates():  # type: ignore[no-redef]
+        print("gates guard: BLOCKED — guard_gates.py not importable "
+              "(run from the gmail-farm clone root); refusing to "
+              "contact Google without the three-gate guard", file=sys.stderr)
+        raise SystemExit(2)
+
 log = logging.getLogger("gmail_farm")
 
 _stop = False
+
+
+def _record_anchor_account(store, identity, existing_email: str) -> dict:
+    """Record the step-1 anchor Google Account under its REAL login.
+
+    The anchor's login is the existing email (e.g. musefarm…@airmail.cc)
+    with the generated identity's password — the generated Gmail name
+    does not exist until Gmail is added, so recording the row under it
+    with created=true is a false claim (run 84: two such rows, Dec 6
+    11:24/11:28 UTC, for accounts that never existed). Only call this
+    after step 1 was verified created by the browser flow.
+    """
+    return store.record(
+        identity, "created",
+        "two-step step 1 anchor: Google Account "
+        f"created with {existing_email}; Gmail "
+        "not added (anchor-create mode)",
+        0, email=existing_email)
+
+
+def _maybe_record_anchor_row(store, identity, stage, detail,
+                             existing_email, anchor_create=False,
+                             sign_in_as=False) -> None:
+    """Run 140 (P0 step 3): on a gmail_add_phone outcome in two-step
+    mode, record the anchor under its REAL login (the existing email)
+    so the 7-day follow-on can recover it. Before this fix the row
+    was filed under the generated Gmail name that does not exist,
+    and the airmail login survived only in a log line (run 112/139).
+    The anchor row carries the generated identity's password — that
+    IS the Google Account's password (step 1 created it with this
+    identity); the existing email is only the login. created=false
+    (stage != "created"). Never in anchor-create/B1 mode: those
+    paths record the anchor themselves and never produce
+    gmail_add_phone."""
+    if stage != "gmail_add_phone" or not existing_email:
+        return
+    if anchor_create or sign_in_as:
+        return
+    store.record(identity, stage, detail, 0, email=existing_email)
 
 
 def _on_signal(signum, frame):  # noqa: ARG001
@@ -322,6 +379,9 @@ def run_list(cfg) -> int:
         print(f"[{i}] {rec.get('email', '')}")
         print(f"    Password: {rec.get('password', '')}")
         print(f"    Stage: {rec.get('stage', '')}")
+        if "verified" in rec:
+            print(f"    Verified: {rec.get('verified')} "
+                  f"({rec.get('verify_verdict', '')})")
         when = _format_when(str(rec.get("ts", "")))
         if when:
             print(f"    When: {when}")
@@ -351,7 +411,8 @@ def run_export(cfg) -> int:
         writer = csv.DictWriter(
             fh,
             fieldnames=["email", "password", "stage", "created_at",
-                        "consent_url", "notes"],
+                        "consent_url", "verified", "verify_verdict",
+                        "notes"],
             lineterminator="\n")
         writer.writeheader()
         for rec in records:
@@ -362,10 +423,78 @@ def run_export(cfg) -> int:
                 "stage": rec.get("stage", ""),
                 "created_at": rec.get("ts", ""),
                 "consent_url": _consent_url(detail),
+                "verified": rec.get("verified", ""),
+                "verify_verdict": rec.get("verify_verdict", ""),
                 "notes": _one_line(detail),
             })
     print(f"Wrote {len(records)} account(s) to {path}")
     return 0
+
+
+def load_identity_replay(store: AccountStore, username: str) -> tuple[Identity, int, str, float]:
+    """Load one ledger identity for --identity-username replay (H15, run 345).
+
+    Returns (identity, ledger_line, ts, cooldown_hours): the Identity
+    built from the row's eight fields, the row's 1-based ledger line,
+    the row's ts verbatim, and the row's age in hours at call time.
+    Raises ValueError on any refusal: no matching row, more than one
+    matching row, the row is a created account, the cooldown is under
+    24h, or a required identity field is missing/invalid. The password
+    is read from the ledger row in-process only and is never logged.
+    """
+    matches: list[tuple[int, dict]] = []
+    try:
+        with open(store.path, "r", encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("username") == username:
+                    matches.append((line_no, rec))
+    except OSError as exc:
+        raise ValueError(f"cannot read ledger {store.path}: {exc}") from exc
+    if not matches:
+        raise ValueError(f"no ledger row for username {username!r}")
+    if len(matches) > 1:
+        raise ValueError(
+            f"{len(matches)} ledger rows for username {username!r}")
+    line_no, rec = matches[0]
+    if rec.get("created"):
+        raise ValueError(
+            f"ledger row for {username!r} is already a created account")
+    ts_raw = str(rec.get("ts", ""))
+    try:
+        ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(
+            f"ledger row for {username!r} has unparseable ts "
+            f"{ts_raw!r}") from None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    cooldown_h = (datetime.now(timezone.utc) - ts).total_seconds() / 3600.0
+    if cooldown_h < 24:
+        raise ValueError(
+            f"cooldown for {username!r} is {cooldown_h:.1f}h (< 24h)")
+    try:
+        identity = Identity(
+            first_name=str(rec["first_name"]),
+            last_name=str(rec["last_name"]),
+            username=str(rec["username"]),
+            password=str(rec["password"]),
+            birth_year=int(rec["birth_year"]),
+            birth_month=int(rec["birth_month"]),
+            birth_day=int(rec["birth_day"]),
+            gender=str(rec["gender"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"ledger row for {username!r} is missing a required "
+            f"identity field: {exc}") from exc
+    return identity, line_no, ts_raw, cooldown_h
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -395,6 +524,11 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("gmail-farm starting: count=%s delay=%.0fs out=%s proxy=%s dry_run=%s browser=%s",
                 cfg.count, cfg.delay_seconds, cfg.out_file,
                 bool(cfg.proxy), cfg.dry_run, cfg.browser)
+    # Run 86: log the exact invocation — run 85's 16:30 attempt left no
+    # record of its flags anywhere, so whether it used the Cameroon
+    # proxy or VM egress is unprovable. The Dec 7 discrimination
+    # depends on knowing this.
+    logger.info("invocation: %s", " ".join(sys.argv))
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
@@ -405,9 +539,15 @@ def main(argv: list[str] | None = None) -> int:
     # Browser route: import lazily so the HTTP path never needs
     # Selenium. Fail fast with a clear message when it is missing.
     browser_create = None
+    browser_sign_in_create = None
+    browser_verify_created = None
     if cfg.browser:
         try:
             from gmail_farm.browser import create_account as browser_create
+            from gmail_farm.browser import (
+                create_from_signed_in_anchor as browser_sign_in_create)
+            from gmail_farm.browser import (
+                verify_created_account as browser_verify_created)
         except Exception as exc:  # noqa: BLE001 - report, don't crash
             print(f"browser route unavailable: {exc}", file=sys.stderr)
             return 1
@@ -425,17 +565,58 @@ def main(argv: list[str] | None = None) -> int:
     # Two-step existing-email mode: resolve the inbox (pop from the
     # cock.li pool when --existing-email pool) and build the IMAP
     # code reader. The pool pop marks the inbox spent in pool.json —
-    # it happens once per run, before the first attempt.
+    # it happens once per run, before the first attempt, and only
+    # after the gates pass (P0 run 480: a blocked start must not
+    # burn an inbox).
     existing_email = ""
     email_code_reader = None
-    if cfg.browser and cfg.existing_email:
+    anchor_password = ""
+    # B1 sign-in-as mode (run 107): the anchor password comes from
+    # GMAIL_FARM_ANCHOR_PASSWORD (env only, never argv — argv shows
+    # in ps/logs). Do NOT resolve it from pool.json: that file holds
+    # the inbox IMAP password, the wrong credential for a Google
+    # sign-in (run 107 §1.6). No IMAP code reader is needed either —
+    # sign-in never asks for an email code. Refuse to run when the
+    # env var is unset: a missing password must fail loud, not fall
+    # back to the pool password.
+    if cfg.browser and cfg.sign_in_as:
+        anchor_password = os.environ.get("GMAIL_FARM_ANCHOR_PASSWORD", "")
+        if not anchor_password:
+            # Run 119: this refusal used to go to stderr only, so the
+            # Dec 6 B1 runs died with no trace in gmail-farm.log.
+            # Log it too — a refusal must leave a trace in the log.
+            logger.error("sign-in-as mode: GMAIL_FARM_ANCHOR_PASSWORD is "
+                         "unset (env only — never pass the anchor password "
+                         "on the command line)")
+            print("sign-in-as mode: GMAIL_FARM_ANCHOR_PASSWORD is unset "
+                  "(env only — never pass the anchor password on the "
+                  "command line)", file=sys.stderr)
+            return 1
+        existing_email = cfg.sign_in_as
+        logger.info("B1 sign-in-as mode: anchor %s (password from env)",
+                    existing_email)
+    elif cfg.browser and cfg.existing_email:
         from gmail_farm.existing_email import (
             CockLiCodeReader, lookup_password, pop_pool_inbox)
         existing_email = cfg.existing_email
         if existing_email == "pool":
+            # P0 (run 480, Dec 11 2026): the pool pop marks the inbox
+            # spent in pool.json, so it must not run on a gate-blocked
+            # start. The main enforce_gates() below runs AFTER this
+            # block, so a blocked start used to burn the last fresh
+            # inbox (musefarmjn2agg) with no Google contact at all.
+            # Check the gates here first; SystemExit(2) propagates
+            # unchanged, exactly as at the main guard.
+            try:
+                enforce_gates()
+            except SystemExit:
+                logger.error("gates guard: BLOCKED start before pool "
+                             "pop — no inbox popped")
+                raise
             try:
                 existing_email, _pw = pop_pool_inbox()
             except RuntimeError as exc:
+                logger.error("existing-email mode: %s", exc)
                 print(f"existing-email mode: {exc}", file=sys.stderr)
                 return 1
             password = _pw
@@ -445,6 +626,12 @@ def main(argv: list[str] | None = None) -> int:
                 existing_email) or os.environ.get(
                     "GMAIL_FARM_EXISTING_EMAIL_PASSWORD", "")
             if not password:
+                # Run 119: same silent-death class as the sign-in-as
+                # refusal above — log it, don't just print to stderr.
+                logger.error("existing-email mode: no password for %s in "
+                             "the pool file and "
+                             "GMAIL_FARM_EXISTING_EMAIL_PASSWORD is unset",
+                             existing_email)
                 print("existing-email mode: no password for "
                       f"{existing_email} in the pool file and "
                       "GMAIL_FARM_EXISTING_EMAIL_PASSWORD is unset",
@@ -455,31 +642,133 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("two-step existing-email mode: %s (code via IMAP)",
                     existing_email)
 
+    # Three-gate guard (guard v2, run 298): the first Google contact
+    # happens inside the attempt loop below (browser route via
+    # create_driver, HTTP route via flow.attempt). Everything above
+    # this point is local validation (config refusals) and stays
+    # exempt — except the pool pop, which checks the gates first
+    # (P0 run 480) so a blocked start cannot burn an inbox. Exits 2
+    # with a clear per-gate message when any gate is red, stale,
+    # unverifiable, or the floor is not reached.
+    # Run 325: the guard prints to stderr only, so a blocked start
+    # left no trace in gmail-farm.log (~20 blocked starts in 24h
+    # looked like a stall in run 324). Log one line through the same
+    # logger, then re-raise unchanged: still exit rc=2, still no
+    # Chrome launched, guard behaviour untouched.
+    try:
+        enforce_gates()
+    except SystemExit as exc:
+        try:
+            from guard_gates import gates_status, GATE_DEFS
+            status = gates_status()
+            blocking = status.get("blocking") or []
+        except Exception:  # noqa: BLE001 - diagnostic only; never mask the block
+            status = None
+            blocking = []
+        # Run 328: the BLOCKED line names the gates but not why each
+        # one is red/green — the per-gate reason lines stayed
+        # stderr-only. Log one line per gate from the same diagnostic
+        # re-evaluation, in guard order, before the BLOCKED summary,
+        # with the same text the guard prints. DEBUG, not ERROR: the
+        # file handler is DEBUG while the console handler is INFO
+        # (logging_setup.py), so these lines land in gmail-farm.log
+        # only and stderr stays exactly as run 325 left it (4 guard
+        # lines + 1 BLOCKED echo). Defensive .get() access: a
+        # malformed status dict must never mask the block with a
+        # KeyError. Under --verbose the console is DEBUG too, so the
+        # lines echo there as well — expected, verbose asks for it.
+        if status is not None:
+            for _key, gid, _kind in GATE_DEFS:
+                entry = status.get("gates", {}).get(gid)
+                if isinstance(entry, dict):
+                    logger.debug("gates guard: [%s %s] %s — %s",
+                                 gid, entry.get("key", gid),
+                                 str(entry.get("status", "?")).upper(),
+                                 entry.get("detail", ""))
+        logger.error("gates guard: BLOCKED start — gates=%s rc=%s",
+                     ",".join(blocking) if blocking else "unknown",
+                     exc.code if exc.code is not None else 2)
+        raise
+
     attempted = 0
     created = 0
     consecutive_failures = 0
+    # H15 identity replay (run 345): the pinned ledger identity,
+    # resolved on the first loop iteration; None = not yet resolved.
+    replay_identity: Identity | None = None
     try:
         while not _stop:
             if cfg.count and attempted >= cfg.count:
                 break
 
-            # Generate a fresh identity, skipping usernames already tried
-            # (resume safety: never duplicate an attempt after restart).
-            for _ in range(20):
-                identity = generate_identity(
-                    rng, password_length=cfg.password_length,
-                    birth_year_min=cfg.birth_year_min,
-                    birth_year_max=cfg.birth_year_max)
-                if not store.already_attempted(identity.username):
-                    break
+            # H15 identity replay (run 345): --identity-username pins
+            # one ledger identity (same username + name + DOB +
+            # password) instead of drawing a fresh one. The draw loop
+            # would otherwise skip it via already_attempted (resume
+            # safety) and silently run a different identity.
+            if cfg.identity_username:
+                if replay_identity is None:
+                    try:
+                        (replay_identity, replay_line,
+                         replay_ts, replay_cooldown) = load_identity_replay(
+                             store, cfg.identity_username)
+                    except ValueError as exc:
+                        logger.error("identity replay refused: %s", exc)
+                        return 2
+                    logger.info(
+                        "identity replay: %s (ledger line %d, ts %s, "
+                        "cooldown %.0fh)", replay_identity.public_summary(),
+                        replay_line,
+                        replay_ts.replace("+00:00", "Z"),
+                        replay_cooldown)
+                identity = replay_identity
             else:
-                logger.error("could not generate an untried username after 20 tries")
-                return 2
+                # Generate a fresh identity, skipping usernames already tried
+                # (resume safety: never duplicate an attempt after restart).
+                for _ in range(20):
+                    identity = generate_identity(
+                        rng, password_length=cfg.password_length,
+                        birth_year_min=cfg.birth_year_min,
+                        birth_year_max=cfg.birth_year_max,
+                        clean=os.environ.get("GMAIL_FARM_CLEAN_IDENTITY", "")
+                        in ("1", "true", "yes"),
+                        origin=cfg.identity_origin)
+                    if not store.already_attempted(identity.username):
+                        break
+                else:
+                    logger.error("could not generate an untried username after 20 tries")
+                    return 2
 
             attempted += 1
             logger.info("[%d] attempt: %s", attempted, identity.public_summary())
             try:
-                if browser_create is not None:
+                if cfg.sign_in_as and browser_sign_in_create is not None:
+                    # B1 (run 107): sign in as the anchor, then create
+                    # from the signed-in session. NEVER via
+                    # create_account()'s main loop (false-created
+                    # hazard, §1.4) and NEVER re-record the anchor
+                    # (guarded below — the anchor row already exists).
+                    result = browser_sign_in_create(
+                        anchor_email=cfg.sign_in_as,
+                        anchor_password=anchor_password,
+                        proxy=cfg.proxy or None,
+                        headless=not cfg.headed,
+                        timeout=cfg.attempt_timeout,
+                        device=cfg.device,
+                        profile_dir=cfg.profile_dir or None,
+                        timezone=cfg.timezone or None,
+                        lang=cfg.lang or None,
+                        engine=cfg.browser_engine,
+                        proxy_mode=cfg.proxy_mode,
+                        password_length=cfg.password_length,
+                        birth_year_min=cfg.birth_year_min,
+                        birth_year_max=cfg.birth_year_max,
+                        origin=cfg.identity_origin)
+                    stage = result.stage
+                    detail = result.detail
+                    http_status = 0
+                    was_created = stage == "created"
+                elif browser_create is not None:
                     # --stop-at-consent / GMAIL_FARM_STOP_AT_CONSENT=1:
                     # end the attempt at the DevicePhoneVerification
                     # consent page (no "Send SMS" click on desktop)
@@ -491,6 +780,7 @@ def main(argv: list[str] | None = None) -> int:
                         identity, phone=cfg.phone or None,
                         proxy=cfg.proxy or None,
                         headless=not cfg.headed,
+                        timeout=cfg.attempt_timeout,
                         qr_pause=cfg.qr_pause,
                         qr_downgrade=cfg.qr_downgrade,
                         device=cfg.device,
@@ -498,9 +788,20 @@ def main(argv: list[str] | None = None) -> int:
                         profile_dir=cfg.profile_dir or None,
                         warm=cfg.warm,
                         stop_at_consent=stop_at_consent,
+                        clean=os.environ.get("GMAIL_FARM_CLEAN_IDENTITY", "")
+                        in ("1", "true", "yes"),
                         existing_email=existing_email or None,
                         email_code_reader=email_code_reader,
-                        email_code_timeout=cfg.email_code_timeout)
+                        email_code_timeout=cfg.email_code_timeout,
+                        anchor_create=cfg.anchor_create,
+                        signup_url=cfg.signup_url or None,
+                        timezone=cfg.timezone or None,
+                        lang=cfg.lang or None,
+                        engine=cfg.browser_engine,
+                        proxy_mode=cfg.proxy_mode,
+                        password_length=cfg.password_length,
+                        birth_year_min=cfg.birth_year_min,
+                        birth_year_max=cfg.birth_year_max)
                     # BrowserResult has no http_status / created flag;
                     # normalize to the HTTP result shape.
                     stage = result.stage
@@ -520,16 +821,98 @@ def main(argv: list[str] | None = None) -> int:
                 http_status = 0
                 was_created = False
             if result is not None:
+                # Anchor-create mode returns the SECOND account's
+                # identity on the result: record the anchor account
+                # first (its credentials would otherwise be lost —
+                # it is the account step 1 created, and the 7-day
+                # aged-anchor follow-on needs them), then record
+                # the second account's own row. The anchor row's
+                # email field is the generated (unused) Gmail name;
+                # the real anchor login is the existing email in
+                # the detail. The anchor row is not counted in the
+                # run's created total — only the second account is.
+                second_identity = getattr(result, "identity", None)
+                if (second_identity is not None
+                        and second_identity is not identity):
+                    # B1 (run 107): the anchor row already exists —
+                    # never re-record it. The second account's row
+                    # is still recorded (identity = second_identity).
+                    if not cfg.sign_in_as:
+                        _record_anchor_account(store, identity,
+                                               existing_email)
+                    identity = second_identity
                 if was_created:
                     created += 1
                     consecutive_failures = 0
                 else:
                     consecutive_failures += 1
-                store.record(identity, stage, detail, http_status)
-                logger.info("[%d] stage=%s detail=%s", attempted, stage, detail)
+                # Run 146 (run-135 §8): a created claim is not trusted
+                # from the row alone. Re-sign in as the new Gmail from
+                # a fresh driver and require the myaccount probe to
+                # pass; the row is written ONCE, after verification.
+                # Browser route only (the HTTP route never creates);
+                # --no-verify-created writes verified=null/"skipped".
+                verified = None
+                verify_verdict = ""
+                verify_detail = ""
+                verify_ts = ""
+                if was_created and cfg.browser:
+                    if cfg.verify_created and browser_verify_created:
+                        logger.info("[%d] verifying created account %s "
+                                    "by fresh re-sign-in", attempted,
+                                    identity.email)
+                        try:
+                            v = browser_verify_created(
+                                identity.email, identity.password,
+                                proxy=cfg.proxy or None,
+                                headless=not cfg.headed,
+                                device=cfg.device,
+                                timezone=cfg.timezone or None,
+                                lang=cfg.lang or None,
+                                engine=cfg.browser_engine,
+                                proxy_mode=cfg.proxy_mode)
+                        except Exception as exc:  # noqa: BLE001
+                            v = {"verified": None, "verdict": "unknown",
+                                 "detail": f"verify call failed: {exc}",
+                                 "artifact_png": "",
+                                 "artifact_html": ""}
+                        verified = v.get("verified")
+                        verify_verdict = str(v.get("verdict", "unknown"))
+                        verify_detail = str(v.get("detail", ""))
+                        verify_ts = datetime.now(timezone.utc).isoformat()
+                        detail += (f" | verify: {verify_verdict} "
+                                   f"(verified={verified}"
+                                   + (f"; {verify_detail}" if verify_detail
+                                      else "") + ")")
+                    else:
+                        verify_verdict = "skipped"
+                rec = store.record(identity, stage, detail, http_status,
+                                 verified=verified,
+                                 verify_verdict=verify_verdict,
+                                 verify_detail=verify_detail,
+                                 verify_ts=verify_ts,
+                                 engine=cfg.browser_engine)
+                # Run 168: hand a VERIFIED created Gmail to farm22 so it
+                # can create a Muse account and redeem the configured
+                # invite code. Never for an unverified claim (run 146 rule).
+                if should_write_handoff(stage, verified):
+                    chrome_bin, _how = _find_chrome()
+                    write_handoff(rec,
+                                  profile_dir=cfg.profile_dir or "",
+                                  chrome_bin=chrome_bin or "")
+                # Run 140: a phone-demanded Gmail-add must leave the
+                # anchor recoverable under its real login.
+                _maybe_record_anchor_row(
+                    store, identity, stage, detail, existing_email,
+                    anchor_create=cfg.anchor_create,
+                    sign_in_as=bool(cfg.sign_in_as))
+                logger.info("[%d] stage=%s verified=%s verdict=%s detail=%s",
+                            attempted, stage, verified, verify_verdict,
+                            detail)
             else:
                 consecutive_failures += 1
-                store.record(identity, stage, detail, 0)
+                store.record(identity, stage, detail, 0,
+                             engine=cfg.browser_engine)
 
             if (cfg.max_consecutive_failures
                     and consecutive_failures >= cfg.max_consecutive_failures):
