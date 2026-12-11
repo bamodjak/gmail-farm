@@ -87,6 +87,47 @@ def test_bad_config_exits_1():
     assert "config error" in result.stderr
 
 
+def _env_without(*names):
+    """os.environ with the named vars removed (deterministic refusal)."""
+    env = dict(os.environ)
+    for name in names:
+        env.pop(name, None)
+    return env
+
+
+def test_sign_in_as_refusal_is_logged(tmp_path):
+    # Run 119: the Dec 6 B1 runs died at the GMAIL_FARM_ANCHOR_PASSWORD
+    # refusal with no trace in gmail-farm.log (print to stderr only).
+    # The refusal must now also land in the log file.
+    log = tmp_path / "farm.log"
+    result = run_cli("--browser", "--sign-in-as", "anchor@example.com",
+                     "--profile-dir", str(tmp_path / "prof"),
+                     "--no-qr-pause", "--count", "1",
+                     "--log-file", str(log),
+                     "--out", str(tmp_path / "accounts.jsonl"),
+                     env=_env_without("GMAIL_FARM_ANCHOR_PASSWORD"))
+    assert result.returncode == 1
+    assert "GMAIL_FARM_ANCHOR_PASSWORD is unset" in result.stderr
+    assert "GMAIL_FARM_ANCHOR_PASSWORD is unset" in log.read_text(
+        encoding="utf-8")
+
+
+def test_existing_email_no_password_refusal_is_logged(tmp_path):
+    # Same silent-death class: unknown address, no pool entry, no env
+    # password — must exit 1 AND leave the refusal in the log.
+    log = tmp_path / "farm.log"
+    result = run_cli("--browser", "--existing-email",
+                     "not-in-pool-xyz@example.com",
+                     "--no-qr-pause", "--count", "1",
+                     "--log-file", str(log),
+                     "--out", str(tmp_path / "accounts.jsonl"),
+                     env=_env_without("GMAIL_FARM_EXISTING_EMAIL_PASSWORD"))
+    assert result.returncode == 1
+    assert "no password for not-in-pool-xyz@example.com" in result.stderr
+    assert "no password for not-in-pool-xyz@example.com" in log.read_text(
+        encoding="utf-8")
+
+
 def test_check_import_stdlib():
     ok, _ = _check_import("json")
     assert ok is True

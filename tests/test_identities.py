@@ -53,3 +53,30 @@ def test_public_summary_hides_password():
     ident = generate_identity(random.Random(7))
     assert ident.password not in ident.public_summary()
     assert ident.email in ident.public_summary()
+
+
+def test_french_origin_draws_from_french_pools():
+    from gmail_farm.identities import (
+        FRENCH_FEMALE_FIRST_NAMES,
+        FRENCH_LAST_NAMES,
+        FRENCH_MALE_FIRST_NAMES,
+    )
+    rng = random.Random(83)
+    for _ in range(30):
+        ident = generate_identity(rng, origin="fr")
+        assert ident.last_name in FRENCH_LAST_NAMES
+        assert ident.first_name in (
+            FRENCH_MALE_FIRST_NAMES + FRENCH_FEMALE_FIRST_NAMES)
+        assert ident.first_name.isascii() and ident.last_name.isascii()
+    # Clean mode too: gender-matched French first name.
+    for _ in range(30):
+        ident = generate_identity(rng, origin="fr", clean=True)
+        pool = (FRENCH_MALE_FIRST_NAMES if ident.gender == "male"
+                else FRENCH_FEMALE_FIRST_NAMES)
+        assert ident.first_name in pool
+        assert ident.last_name in FRENCH_LAST_NAMES
+
+
+def test_unknown_origin_rejected():
+    with pytest.raises(ValueError):
+        generate_identity(random.Random(1), origin="xx")

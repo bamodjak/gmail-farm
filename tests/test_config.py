@@ -32,6 +32,27 @@ def test_count_must_be_non_negative():
         build_config(["--count", "-1"])
 
 
+def test_attempt_timeout_defaults_to_600():
+    cfg = build_config(["--count", "1"])
+    assert cfg.attempt_timeout == 600.0
+    assert cfg.email_code_timeout == 600.0
+
+
+def test_attempt_timeout_flag_and_env(monkeypatch):
+    cfg = build_config(["--count", "1", "--attempt-timeout", "1200"])
+    assert cfg.attempt_timeout == 1200.0
+    monkeypatch.setenv("GMAIL_FARM_ATTEMPT_TIMEOUT", "900")
+    cfg = build_config(["--count", "1"])
+    assert cfg.attempt_timeout == 900.0
+
+
+def test_attempt_timeout_must_be_positive():
+    with pytest.raises(ValueError):
+        build_config(["--count", "1", "--attempt-timeout", "0"])
+    with pytest.raises(ValueError):
+        build_config(["--count", "1", "--attempt-timeout", "-5"])
+
+
 def test_password_length_bounds():
     with pytest.raises(ValueError):
         build_config(["--password-length", "7"])
@@ -86,3 +107,53 @@ def test_stage_needs_list():
 def test_proxy_must_be_http_url():
     with pytest.raises(ValueError):
         build_config(["--proxy", "127.0.0.1:8080"])
+
+
+def test_lang_and_identity_origin_parse():
+    cfg = build_config(["--browser", "--lang", "fr-FR",
+                        "--identity-origin", "fr"])
+    assert cfg.lang == "fr-FR"
+    assert cfg.identity_origin == "fr"
+
+
+def test_lang_requires_browser():
+    with pytest.raises(ValueError):
+        build_config(["--lang", "fr-FR"])
+
+
+def test_bad_lang_rejected():
+    with pytest.raises(ValueError):
+        build_config(["--browser", "--lang", "french"])
+    with pytest.raises(ValueError):
+        build_config(["--browser", "--lang", "fr-FR-x"])
+
+
+def test_identity_origin_requires_browser():
+    with pytest.raises(ValueError):
+        build_config(["--identity-origin", "fr"])
+
+
+def test_bad_identity_origin_rejected():
+    with pytest.raises(ValueError):
+        build_config(["--browser", "--identity-origin", "de"])
+
+
+def test_dry_run_refused_with_browser():
+    # Run 161: --dry-run --browser launched a real signup attempt.
+    # The browser route has no dry-run path, so refuse the combination.
+    with pytest.raises(ValueError):
+        build_config(["--browser", "--dry-run"])
+    with pytest.raises(ValueError):
+        build_config(["--browser", "--browser-engine", "firefox", "--dry-run"])
+
+
+def test_dry_run_allowed_without_browser():
+    cfg = build_config(["--dry-run"])
+    assert cfg.dry_run is True
+    assert cfg.browser is False
+
+
+def test_browser_allowed_without_dry_run():
+    cfg = build_config(["--browser"])
+    assert cfg.browser is True
+    assert cfg.dry_run is False

@@ -64,6 +64,22 @@ class Config:
     # plain HTTP. Needed because Google's signup now requires a
     # BotGuard attestation that only a real browser can produce.
     browser: bool = False
+    # Browser engine for --browser (run 79, EXPERIMENTAL Dec 6 2026):
+    # 'chrome' (default) or 'firefox'. Firefox is the only engine
+    # that survives the Cameroon mobile proxy (Chrome gets
+    # ERR_CONNECTION_RESET through it — runs 42/72/77; Firefox
+    # loads accounts.google.com fine — run 78 transport probe).
+    # Firefox has no CDP, so device spoofs / timezone override do
+    # not apply to it; a Firefox profile must be warmed separately
+    # (Chrome's profiles/vm-warm1 is unusable by Firefox).
+    browser_engine: str = "chrome"
+    # Proxy mode for --browser (run 80, EXPERIMENTAL Dec 6 2026):
+    # 'direct' (default) or 'mitm'. 'mitm' routes Chrome through a
+    # local MITM forwarder (gmail_farm.mitm_proxy) that re-originates
+    # the upstream TLS with a small classical ClientHello — the only
+    # way Chrome survives the Cameroon mobile proxy (run 79 probe).
+    # Chrome-only; Firefox reaches the proxy directly.
+    proxy_mode: str = "direct"
     # The user's OWN phone number (E.164, e.g. +15551234567), used
     # only with --browser when Google asks for phone verification.
     # The tool never pays for a number: the SMS goes to the user's
@@ -105,6 +121,13 @@ class Config:
     # True when the user set --stop-at-consent / --no-stop-at-consent
     # explicitly (used only for validation).
     _stop_at_consent_set: bool = False
+    # Run 146: after a created=true result, re-sign in as the new
+    # Gmail from a fresh driver and require the myaccount probe to
+    # pass before trusting the claim (run-135 §8). Default on —
+    # the cost lands only on created rows. --no-verify-created is
+    # the escape hatch; the row then carries verified=null,
+    # verify_verdict="skipped".
+    verify_created: bool = True
     # Setup check: --check verifies the setup (Python version,
     # required packages, Google Chrome, ChromeDriver) and exits
     # without attempting any signup.
@@ -164,6 +187,67 @@ class Config:
     # IMAP-visible 02:20), so 180s timed out on a mail that HAD been
     # sent. Default 600.
     email_code_timeout: float = 600.0
+    # Wall-clock budget for ONE browser attempt in seconds
+    # (run 138, Dec 7 2026). The outer deadline in create_account
+    # defaults to 600s and is checked only at the step-loop top, so
+    # a 600s email-code wait that starts ~80s in can still be
+    # running at 680s elapsed — a code arriving late then dies as
+    # "attempt timed out after 600s" AFTER verification succeeded.
+    # This is a DIFFERENT timeout from --timeout (the 30s HTTP
+    # timeout, the naming trap in run 138). The mint passes 1200
+    # here so a slow code (~600s, run 29) still leaves room to
+    # submit it; the code wait is clamped to the remaining budget
+    # minus a 120s reserve (see _clamp_code_wait in browser.py).
+    attempt_timeout: float = 600.0
+    # Anchor-create mode (browser route only, EXPERIMENTAL Dec 6
+    # 2026, run 55): in two-step mode, after step 1 creates the
+    # Google Account with the existing email, create a SECOND
+    # account from the signed-in session (account switcher ->
+    # "Create account") instead of adding Gmail at mail.google.com.
+    # The anchor must be a farm-created account (never Bachir's).
+    # Requires --existing-email. Empty = off (Gmail-add step).
+    anchor_create: bool = False
+    # B1 signed-in-session creation (browser route only, run 107):
+    # sign in as an EXISTING farm-created Google Account (the
+    # anchor), then create a second account from the signed-in
+    # session (account switcher -> "Create account") instead of the
+    # signed-out signup. Value is the anchor's login email. Implies
+    # anchor_create + existing_email. Requires --profile-dir: sign
+    # in on a COPY of the warmed profile, never vm-warm1 itself.
+    # The anchor password comes from GMAIL_FARM_ANCHOR_PASSWORD
+    # (env only, never argv) — the pool file holds IMAP passwords,
+    # which are the wrong credential for a Google sign-in.
+    sign_in_as: str = ""
+    # Signup entry URL override (browser route only, EXPERIMENTAL
+    # Dec 6 2026, run 73 / helper run 72): replaces the default
+    # webcreateaccount URL as the flow's entry point, e.g. the
+    # lifecycle name-step deep link. Must be an
+    # accounts.google.com URL. Empty = default.
+    signup_url: str = ""
+    # JS timezone override (browser route only, EXPERIMENTAL Dec 6
+    # 2026, run 76, locale/geo alignment): an IANA timezone id that
+    # must match the egress IP's country, e.g. "America/New_York"
+    # when the exit IP geolocates to the US. Empty = no override.
+    timezone: str = ""
+    # Browser language (browser route only, EXPERIMENTAL Dec 6
+    # 2026, run 83, coherent-locale package): a BCP-47 tag such as
+    # "fr-FR". Overrides the --lang=en-US default tied to
+    # --timezone and adds hl=<primary> to the signup entry URL.
+    # Empty = no override.
+    lang: str = ""
+    # Identity origin (browser route only, EXPERIMENTAL Dec 6 2026,
+    # run 83, coherent-locale package): "fr" draws the identity
+    # from the French name pools so the name agrees with a fr-FR
+    # browser language and a francophone exit IP. Empty = default
+    # mixed pools.
+    identity_origin: str = ""
+
+    # Identity replay (H15, run 345): pin one ledger identity by
+    # username (--identity-username) instead of drawing a fresh one.
+    # Empty = the normal draw path. The loader in gmail_farm.py
+    # validates (exactly one matching row, not created, >= 24h
+    # cooldown); config does no validation beyond non-empty.
+    identity_username: str = ""
 
     def validate(self) -> None:
         """Raise ValueError on any invalid setting."""
@@ -179,10 +263,23 @@ class Config:
             raise ValueError("birth years must satisfy 1900 <= min <= max <= 2013")
         if self.timeout <= 0:
             raise ValueError("--timeout must be > 0")
+        if self.attempt_timeout <= 0:
+            raise ValueError("--attempt-timeout must be > 0")
         if self.max_consecutive_failures < 0:
             raise ValueError("--max-consecutive-failures must be >= 0")
         if self.proxy and not re.match(r"^https?://", self.proxy):
             raise ValueError("--proxy must be an http(s) URL, e.g. http://127.0.0.1:8080")
+        if self.proxy_mode not in ("direct", "mitm"):
+            raise ValueError("--proxy-mode must be 'direct' or 'mitm'")
+        if self.proxy_mode == "mitm" and self.browser_engine != "chrome":
+            raise ValueError("--proxy-mode mitm is Chrome-only; "
+                             "Firefox reaches the proxy directly")
+        if self.dry_run and self.browser:
+            raise ValueError("--dry-run is a no-op with --browser: the "
+                             "browser route always performs a real signup "
+                             "attempt (create_account has no dry-run path); "
+                             "remove --dry-run, or drop --browser to use "
+                             "the HTTP dry run")
         if not self.out_file:
             raise ValueError("--out must not be empty")
         if not self.log_file:
@@ -200,14 +297,20 @@ class Config:
         if self.device not in ("desktop", "ipad-mini", "android-phone"):
             raise ValueError("--device must be 'desktop', 'ipad-mini' "
                              "or 'android-phone'")
+        if self.browser_engine not in ("chrome", "firefox"):
+            raise ValueError("--browser-engine must be 'chrome' or "
+                             "'firefox'")
+        if self.browser_engine != "chrome" and not self.browser:
+            raise ValueError("--browser-engine only applies with "
+                             "--browser")
         if self.device != "desktop" and not self.browser:
             raise ValueError("--device only applies with --browser")
         if self.entry_point not in ("direct", "youtube", "drive", "photos",
                                    "cloud-console", "play", "aistudio",
-                                   "chromesync"):
+                                   "chromesync", "dice"):
             raise ValueError("--entry-point must be direct, youtube, drive, "
-                             "photos, cloud-console, play, aistudio or "
-                             "chromesync")
+                             "photos, cloud-console, play, aistudio, "
+                             "chromesync or dice")
         if self.entry_point != "direct" and not self.browser:
             raise ValueError("--entry-point only applies with --browser")
         if self.profile_dir and not self.browser:
@@ -216,6 +319,40 @@ class Config:
             raise ValueError("--warm only applies with --browser")
         if self.existing_email and not self.browser:
             raise ValueError("--existing-email only applies with --browser")
+        if self.anchor_create and not self.browser:
+            raise ValueError("--anchor-create only applies with --browser")
+        if self.anchor_create and not self.existing_email:
+            raise ValueError("--anchor-create only applies with "
+                             "--existing-email")
+        if self.sign_in_as and not self.browser:
+            raise ValueError("--sign-in-as only applies with --browser")
+        if self.sign_in_as and not self.profile_dir:
+            raise ValueError("--sign-in-as requires --profile-dir "
+                             "(sign in on a COPY of the warmed profile, "
+                             "never vm-warm1 itself)")
+        if self.sign_in_as and "@" not in self.sign_in_as:
+            raise ValueError("--sign-in-as must be an email address")
+        if self.signup_url and not self.browser:
+            raise ValueError("--signup-url only applies with --browser")
+        if self.signup_url and not self.signup_url.startswith(
+                "https://accounts.google.com/"):
+            raise ValueError("--signup-url must be an "
+                             "https://accounts.google.com/ URL")
+        if self.timezone and not self.browser:
+            raise ValueError("--timezone only applies with --browser")
+        if self.timezone and "/" not in self.timezone \
+                and self.timezone != "UTC":
+            raise ValueError("--timezone must be an IANA id, e.g. "
+                             "America/New_York")
+        if self.lang and not self.browser:
+            raise ValueError("--lang only applies with --browser")
+        if self.lang and not re.match(
+                r"^[A-Za-z]{2,3}(-[A-Za-z]{2})?$", self.lang):
+            raise ValueError("--lang must be a BCP-47 tag, e.g. fr-FR")
+        if self.identity_origin and not self.browser:
+            raise ValueError("--identity-origin only applies with --browser")
+        if self.identity_origin not in ("", "fr"):
+            raise ValueError("--identity-origin must be 'fr' (or empty)")
         if self.existing_email and self.existing_email != "pool" \
                 and "@" not in self.existing_email:
             raise ValueError(
@@ -271,6 +408,19 @@ def build_config(argv: list[str] | None = None) -> Config:
                    help="use a real Chrome browser (Selenium) instead of "
                    "plain HTTP; needed because Google's signup requires a "
                    "BotGuard attestation only a real browser can produce")
+    p.add_argument("--browser-engine", choices=["chrome", "firefox"],
+                   default=os.environ.get("GMAIL_FARM_BROWSER_ENGINE", "chrome"),
+                   help="browser engine for --browser (default chrome): "
+                   "firefox routes through the Cameroon mobile proxy, "
+                   "which Chrome cannot use (ERR_CONNECTION_RESET); "
+                   "transport-proven run 78 (browser route only)")
+    p.add_argument("--proxy-mode", choices=["direct", "mitm"],
+                   default=os.environ.get("GMAIL_FARM_PROXY_MODE", "direct"),
+                   help="how --browser reaches --proxy (default direct): "
+                   "mitm routes Chrome through a local MITM forwarder "
+                   "that re-originates TLS with a small ClientHello — "
+                   "the only way Chrome survives the Cameroon mobile "
+                   "proxy (run 79 transport probe); Chrome-only")
     p.add_argument("--phone", default=os.environ.get("GMAIL_FARM_PHONE", ""),
                    help="your OWN phone number in E.164 format "
                    "(e.g. +15551234567), used only with --browser when "
@@ -301,6 +451,13 @@ def build_config(argv: list[str] | None = None) -> Config:
                    "and tap 'Send SMS' there (browser route only) "
                    "[default: off; also settable with "
                    "GMAIL_FARM_STOP_AT_CONSENT=1]")
+    p.add_argument("--verify-created", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="after a created account, re-sign in as it "
+                   "from a fresh browser and require the myaccount "
+                   "probe to pass before trusting the claim "
+                   "(browser route only) [default: on; also settable "
+                   "with GMAIL_FARM_VERIFY_CREATED=0]")
     p.add_argument("--check", action="store_true",
                    help="check the setup (Python version, required "
                    "packages, Google Chrome, ChromeDriver) and exit "
@@ -334,7 +491,7 @@ def build_config(argv: list[str] | None = None) -> Config:
     p.add_argument("--entry-point",
                    choices=["direct", "youtube", "drive", "photos",
                             "cloud-console", "play", "aistudio",
-                            "chromesync"],
+                            "chromesync", "dice"],
                    default=os.environ.get("GMAIL_FARM_ENTRY_POINT", "direct"),
                    help="browser signup entry point (browser route "
                    "only): start from a Google service instead of the "
@@ -342,8 +499,9 @@ def build_config(argv: list[str] | None = None) -> Config:
                    "(ytgm), cloud-console (the google-qr-sms-helper "
                    "entry point, untested for signup), play (Play "
                    "Store web), aistudio (AI Studio), chromesync "
-                   "(chrome://settings/syncSetup -> Turn on sync) "
-                   "[default: direct]")
+                   "(chrome://settings/syncSetup -> Turn on sync), "
+                   "dice (signin/chrome/sync?ssp=1 -> Create account; "
+                   "DICE test only, run 391) [default: direct]")
     p.add_argument("--profile-dir", default=os.environ.get("GMAIL_FARM_PROFILE_DIR", ""),
                    help="persistent Chrome profile directory (browser "
                    "route only): cookies/history survive across "
@@ -367,6 +525,59 @@ def build_config(argv: list[str] | None = None) -> Config:
                    "email verification code in the existing inbox "
                    "[default: 600] (180 was too short: cock.li took "
                    "~10 min to surface the mail in run 29)")
+    p.add_argument("--attempt-timeout", type=float,
+                   default=_env_float("GMAIL_FARM_ATTEMPT_TIMEOUT", 600.0),
+                   help="browser route: wall-clock budget in seconds "
+                   "for one attempt [default: 600]. NOT the HTTP "
+                   "timeout (--timeout, 30s). The email-code wait is "
+                   "clamped to the remaining budget minus a 120s "
+                   "reserve, so pass 1200 for the anchor mint (a "
+                   "~600s code, run 29, must still leave room to "
+                   "submit it)")
+    p.add_argument("--anchor-create", action="store_true",
+                   help="anchor-create mode: in two-step mode, after "
+                   "step 1 creates the Google Account, create a "
+                   "second account from the signed-in session "
+                   "(account switcher -> Create account) instead of "
+                   "adding Gmail at mail.google.com (browser route "
+                   "only; requires --existing-email)")
+    p.add_argument("--sign-in-as",
+                   default=os.environ.get("GMAIL_FARM_SIGN_IN_AS", ""),
+                   help="B1 mode: sign in as an existing farm-created "
+                   "Google Account (the anchor email) and create a "
+                   "second account from the signed-in session "
+                   "(browser route only; implies --anchor-create; "
+                   "requires --profile-dir; the anchor password comes "
+                   "from GMAIL_FARM_ANCHOR_PASSWORD, env only)")
+    p.add_argument("--signup-url",
+                   default=os.environ.get("GMAIL_FARM_SIGNUP_URL", ""),
+                   help="signup entry URL override (browser route "
+                   "only): replaces the default webcreateaccount URL. "
+                   "WARNING: a tokenless lifecycle deep link is refused "
+                   "at the front door (signup/unknownerror, run 84) — "
+                   "use only a URL that issues dsh/TL")
+    p.add_argument("--timezone",
+                   default=os.environ.get("GMAIL_FARM_TIMEZONE", ""),
+                   help="JS timezone override, IANA id matching the "
+                   "egress IP's country, e.g. America/New_York "
+                   "(browser route only)")
+    p.add_argument("--lang",
+                   default=os.environ.get("GMAIL_FARM_LANG", ""),
+                   help="browser language, BCP-47 tag e.g. fr-FR: sets "
+                   "Chrome --lang and adds hl=<primary> to the signup "
+                   "URL (browser route only)")
+    p.add_argument("--identity-origin",
+                   default=os.environ.get("GMAIL_FARM_IDENTITY_ORIGIN", ""),
+                   help="identity name pool: 'fr' draws French names so "
+                   "the identity agrees with a fr-FR browser and a "
+                   "francophone exit IP (browser route only)")
+    p.add_argument("--identity-username",
+                   default="",
+                   help="replay one ledger identity by username (H15, "
+                   "run 345): load the matching accounts.jsonl row "
+                   "(same name, DOB, password) instead of drawing a "
+                   "fresh identity; refuses when the row is missing, "
+                   "duplicated, already created, or under 24h old")
     p.add_argument("--version", action="version", version="gmail-farm 1.0.0")
 
     args = p.parse_args(argv)
@@ -414,6 +625,24 @@ def build_config(argv: list[str] | None = None) -> Config:
     else:
         stop_at_consent = False
         stop_at_consent_set = False
+    # --verify-created / --no-verify-created: same pattern,
+    # default on.
+    verify_created_env = os.environ.get("GMAIL_FARM_VERIFY_CREATED", "")
+    if args.verify_created is not None:
+        verify_created = args.verify_created
+    elif verify_created_env.lower() in ("0", "false", "no", "off"):
+        verify_created = False
+    elif verify_created_env.lower() in ("1", "true", "yes", "on"):
+        verify_created = True
+    else:
+        verify_created = True
+    # --sign-in-as (B1) implies --anchor-create + --existing-email
+    # (the anchor's login), so the existing validation stays
+    # satisfied. The anchor password is NOT resolved here — it comes
+    # from GMAIL_FARM_ANCHOR_PASSWORD in gmail_farm.py (env only).
+    if args.sign_in_as:
+        args.existing_email = args.sign_in_as
+        args.anchor_create = True
     cfg = Config(
         count=args.count,
         delay_seconds=args.delay,
@@ -431,6 +660,8 @@ def build_config(argv: list[str] | None = None) -> Config:
         dry_run=args.dry_run,
         verbose=args.verbose,
         browser=args.browser or os.environ.get("GMAIL_FARM_BROWSER", "") in ("1", "true", "yes"),
+        browser_engine=args.browser_engine,
+        proxy_mode=args.proxy_mode,
         phone=args.phone,
         headed=args.headed,
         qr_pause=qr_pause,
@@ -439,6 +670,7 @@ def build_config(argv: list[str] | None = None) -> Config:
         _qr_downgrade_set=qr_downgrade_set,
         stop_at_consent=stop_at_consent,
         _stop_at_consent_set=stop_at_consent_set,
+        verify_created=verify_created,
         check=args.check,
         list_accounts=args.list_accounts,
         stage_filter=args.stage,
@@ -449,6 +681,14 @@ def build_config(argv: list[str] | None = None) -> Config:
         warm=args.warm,
         existing_email=args.existing_email,
         email_code_timeout=args.email_code_timeout,
+        attempt_timeout=args.attempt_timeout,
+        anchor_create=args.anchor_create,
+        sign_in_as=args.sign_in_as,
+        signup_url=args.signup_url,
+        timezone=args.timezone,
+        lang=args.lang,
+        identity_origin=args.identity_origin,
+        identity_username=args.identity_username,
     )
     cfg.validate()
     return cfg

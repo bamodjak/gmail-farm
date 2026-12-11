@@ -5,6 +5,23 @@ __pycache__/
 *.log.*
 accounts.jsonl
 accounts.csv
+helper-report-*.md
+probes/
+patch_*.py
+probe_*.py
+!probe_dice_link.py
+!probe_dice_branded.py
+stealth_check.py
+gap*-runbook-*.md
+gap?-*.md
+pool-reconciliation-*.md
+*.bak*
+*.diff
+*.orig
+*.rej
+TWO-STEP.md
+proxy-hunt-2026-12-04.md
+warm_firefox_profile.py
 qr_codes/
 runs/
 profiles/
@@ -12,3 +29,8 @@ profiles/
 venv/
 .env
 .pytest_cache/
+handoff/
+# Live gate state — never commit (README). The .example files are the
+# shippable versions; GATES.json/FLOOR.json carry live state + local paths.
+GATES.json
+FLOOR.json

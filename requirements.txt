@@ -20,3 +20,13 @@ python-dotenv>=1.0
 # DevicePhoneVerification begin URL. Without it the downgrade fails
 # with "no devicephoneverification/begin URL on the page".
 opencv-python-headless>=4.8
+
+# H25 WebKit probe only (run 372, staged, NOT installed): Playwright
+# drives the WebKit engine — Selenium has no WebKit driver on Linux
+# (SafariDriver is macOS-only). The main gmail_farm engine does NOT
+# use Playwright; only probes/probe_webkit_h25.py imports it.
+# Mint-prep install (no Google contact):
+#   .venv/bin/pip install -r requirements.txt
+#   .venv/bin/python -m playwright install webkit
+#   # as root: .venv/bin/python -m playwright install-deps webkit
+playwright>=1.49

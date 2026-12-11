@@ -109,6 +109,28 @@ To verify your setup without a signup, run the test suite:
 .venv/bin/python -m pytest
 ```
 
+## First run / guards
+
+Any command that contacts Google (an attempt, a warm-up, a probe, a
+sign-in check) is gated. Two files control it, and both fail closed:
+if either is missing or incomplete, the command refuses to start.
+
+- `GATES.json` — the operator's holds. Copy `GATES.json.example` to
+  `GATES.json` and fill in your own records. A gate starts red and
+  only a human flips it, with a dated record of the decision — a
+  scheduled run never flips a gate.
+- `FLOOR.json` — the dormancy floor: no Google contact before
+  `floor_utc`, which is the longwarm profile's latest Google visit
+  plus 24 hours. Copy `FLOOR.json.example` to `FLOOR.json` and fill
+  in your own anchor (profile History path, latest Google-visit
+  time, URL count, History-file MD5). After the floor passes, record
+  a new anchor before the next floor period.
+
+Commands that do not contact Google (`--check`, `--list`, `--export`,
+the test suite) work without these files. Do not commit your
+`GATES.json` or `FLOOR.json` — they hold your local paths and live
+gate state; the examples are the shippable versions.
+
 ## How verification works (plain version)
 
 After the form, Google shows one of three checks. Which one appears

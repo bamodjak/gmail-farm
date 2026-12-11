@@ -26,6 +26,25 @@ def test_record_and_read(tmp_path):
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
+def test_record_email_override_uses_real_login(tmp_path):
+    """Run 84: an anchor row must carry the real login email, not the
+    generated Gmail name that does not exist yet."""
+    path = tmp_path / "accounts.jsonl"
+    store = AccountStore(str(path))
+    ident = generate_identity(random.Random(3))
+    rec = store.record(ident, "created", "anchor", 0,
+                       email="nobody@airmail.cc")
+    assert rec["email"] == "nobody@airmail.cc"
+    assert rec["username"] == "nobody"
+    assert rec["created"] is True
+    # The generated Gmail name must not appear anywhere in the row.
+    assert ident.email not in json.dumps(rec)
+    # ...while the default path is unchanged.
+    rec2 = store.record(ident, "blocked", "x", 0)
+    assert rec2["email"] == ident.email
+    assert rec2["username"] == ident.username
+
+
 def test_resume_skips_seen_usernames(tmp_path):
     path = tmp_path / "accounts.jsonl"
     store = AccountStore(str(path))

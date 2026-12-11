@@ -144,16 +144,20 @@ def extract_sms_details(driver, begin_url, iphone_ua, timeout=30):
     consent URL afterwards. The UA override is restored to desktop
     before returning.
     """
-    desktop_ua = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    # Run 98 P4: the iPhone identity comes from the shared profile
+    # helper (header + hints + navigator + metrics, one identity),
+    # not a bare header override; the caller's profile is restored
+    # in `finally` instead of a hardcoded desktop UA. The iphone_ua
+    # argument is kept for the caller's signature; the profile's
+    # IPHONE_UA is authoritative. (Lazy import: browser.py imports
+    # this module lazily, so a top-level import would cycle.)
+    from gmail_farm.browser import (
+        _apply_ua_profile, _probe_ua_identity, _ua_profile)
+    _prev_profile = getattr(driver, "_ua_profile", "iphone") or "iphone"
     try:
-        driver.execute_cdp_cmd("Network.enable", {})
-        driver.execute_cdp_cmd("Network.setUserAgentOverride", {
-            "userAgent": iphone_ua,
-            "acceptLanguage": "en-US,en;q=0.9",
-            "platform": "iPhone",
-        })
-        driver.set_window_size(390, 844)
+        _apply_ua_profile(driver, _ua_profile("iphone"))
+        _log.info("sms extract: UA identity probe: %s",
+                  _probe_ua_identity(driver))
         driver.set_page_load_timeout(60)
         driver.get(begin_url)
         time.sleep(12)
@@ -194,12 +198,7 @@ def extract_sms_details(driver, begin_url, iphone_ua, timeout=30):
         return None, None
     finally:
         try:
-            driver.execute_cdp_cmd("Network.setUserAgentOverride", {
-                "userAgent": desktop_ua,
-                "acceptLanguage": "en-US,en;q=0.9",
-                "platform": "Linux x86_64",
-            })
-            driver.set_window_size(1920, 1080)
+            _apply_ua_profile(driver, _ua_profile(_prev_profile))
         except Exception:  # noqa: BLE001 - restore is best-effort
             pass
 

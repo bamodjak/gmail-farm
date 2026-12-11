@@ -94,12 +94,28 @@ class AccountStore:
         return read_records(self.path)
 
     def record(self, identity: Identity, stage: str, detail: str = "",
-               http_status: int = 0) -> dict:
-        """Append one attempt record and return it."""
+               http_status: int = 0, email: str | None = None,
+               verified=None, verify_verdict: str = "",
+               verify_detail: str = "", verify_ts: str = "",
+               engine: str = "") -> dict:
+        """Append one attempt record and return it.
+
+        ``email`` overrides the row's login address (and the username
+        derived from it). It exists for the anchor-create row: the
+        step-1 Google Account's real login is the existing email
+        (e.g. an airmail.cc address), while ``identity.email`` is the
+        generated Gmail name that does not exist until Gmail is added.
+        Run 84: recording the anchor under the fabricated Gmail with
+        created=true lied to every downstream consumer (two false
+        "created" rows, Dec 6 11:24/11:28 UTC — step 1 never completed,
+        the browser was on signup/unknownerror).
+        """
+        row_email = email or identity.email
         rec = {
             "ts": _utcnow(),
-            "email": identity.email,
-            "username": identity.username,
+            "email": row_email,
+            "username": (row_email.split("@")[0] if email
+                         else identity.username),
             "first_name": identity.first_name,
             "last_name": identity.last_name,
             # Password is stored so a created account stays usable.
@@ -113,6 +129,18 @@ class AccountStore:
             "detail": detail,
             "http_status": http_status,
             "created": stage == "created",
+            # Run 146 (run-135 §8): post-created verification. Tri-state:
+            # True = re-sign-in + myaccount probe both passed;
+            # False = claim disproved (not_found / wrong_password);
+            # None = never checked, skipped, or inconclusive.
+            # Only `verified is True` may be trusted downstream.
+            "verified": verified,
+            "verify_verdict": verify_verdict,
+            "verify_detail": verify_detail,
+            "verify_ts": verify_ts,
+            # Run 308 (H3): which engine ran the attempt — without
+            # this, Firefox vs Chrome outcomes are unattributable.
+            "engine": engine,
         }
         line = json.dumps(rec, ensure_ascii=False) + "\n"
         # Append + flush + fsync so a crash cannot lose the record.
