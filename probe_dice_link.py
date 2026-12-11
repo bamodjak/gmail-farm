@@ -16,7 +16,8 @@ link, any skip/recovery affordance)?
 
 Verdict (run 391 §2.2 criteria, adapted to a no-fill probe):
 - ``ROUTE_OK``  — DICE URL loaded and the in-session clicks reached
-  the signup form (``webcreateaccount`` in the URL or a ``firstName``
+  the signup form (``webcreateaccount`` in the URL, the
+  ``/lifecycle/flows/signup`` route, or a ``firstName``
   field present). The route works; a live DICE attempt
   (``gmail_farm.py --entry-point dice``) is the next step.
 - ``ROUTE_BROKEN`` — the DICE URL did not load, "Create account" was
@@ -112,6 +113,17 @@ def _page_markers(driver) -> dict:
     }
 
 
+def _form_reached(markers: dict, form_url: str) -> bool:
+    """Signup form reached: webcreateaccount URL, firstName field, or
+    the lifecycle signup route (run 386 §1a: signup may land on
+    ``/lifecycle/flows/signup`` instead of ``webcreateaccount`` —
+    without this, a DICE landing there false-negatives as
+    ROUTE_BROKEN). Pure, unit-tested."""
+    return bool(markers.get("webcreateaccount")
+                or markers.get("first_name_field")
+                or "/lifecycle/flows/signup" in (form_url or ""))
+
+
 def run_probe(headless: bool, timeout: int, profile_dir: str | None,
               dump_dir: str) -> dict:
     """Live probe. Returns the verdict dict. Raises SystemExit(2) when
@@ -160,8 +172,8 @@ def run_probe(headless: bool, timeout: int, profile_dir: str | None,
         if markers["skip_text"] and "skip_or_not_now_text" \
                 not in observations["affordances"]:
             observations["affordances"].append("skip_or_not_now_text")
-        observations["form_reached"] = bool(
-            markers["webcreateaccount"] or markers["first_name_field"])
+        observations["form_reached"] = _form_reached(
+            markers, observations["form_url"])
         return _finish(driver, observations, dump_dir, stamp)
     finally:
         if driver is not None:

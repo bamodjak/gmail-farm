@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from probe_dice_link import classify_dice_probe  # noqa: E402
+from probe_dice_link import _form_reached, classify_dice_probe  # noqa: E402
 
 
 def test_not_loaded_is_broken():
@@ -52,3 +52,22 @@ def test_affordance_recorded_not_verdict():
     assert v["verdict"] == "ROUTE_OK"
     assert "dont_have_email_link" in v["reason"]
     assert v["affordances"] == ["dont_have_email_link"]
+
+
+def test_lifecycle_route_counts_as_form_reached():
+    # §4 staleness fix (Dec 11): a DICE landing on
+    # /lifecycle/flows/signup is the signup form even with no
+    # webcreateaccount marker and no firstName field yet.
+    assert _form_reached(
+        {"webcreateaccount": False, "first_name_field": False},
+        "https://accounts.google.com/lifecycle/flows/signup"
+        "?flowName=GlifWebSignIn&flowEntry=SignUp") is True
+
+
+def test_unrelated_url_without_markers_is_not_form_reached():
+    assert _form_reached(
+        {"webcreateaccount": False, "first_name_field": False},
+        "https://accounts.google.com/") is False
+    assert _form_reached(
+        {"webcreateaccount": False, "first_name_field": False},
+        "") is False

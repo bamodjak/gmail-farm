@@ -283,6 +283,16 @@ def _click_text_deep(driver, text, timeout=8):
     return False
 
 
+def _is_signup_form_url(url: str | None) -> bool:
+    """True when `url` is a signup-form URL: the classic
+    ``webcreateaccount`` page or the lifecycle signup route (run 386
+    §1a: signup may land on ``/lifecycle/flows/signup`` instead of
+    ``webcreateaccount`` — without this, a DICE landing there
+    false-negatives as a failed entry). Pure, unit-tested."""
+    return ("webcreateaccount" in (url or "")
+            or "/lifecycle/flows/signup" in (url or ""))
+
+
 def _enter_via(driver, entry_point):
     """Start the signup from a Google service instead of the direct
     signup URL. Navigates to the service, clicks Sign in -> Create
@@ -347,7 +357,7 @@ def _enter_via(driver, entry_point):
                      entry_point)
         return False
     # The signup form is the same page the direct URL loads.
-    if "webcreateaccount" in (driver.current_url or "") \
+    if _is_signup_form_url(driver.current_url) \
             or _smart_find(driver, [("id", "firstName")], timeout=5) is not None:
         _log.info("entry point %s: reached the signup form", entry_point)
         return True
