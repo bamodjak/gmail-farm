@@ -83,17 +83,23 @@ def write_handoff(rec: dict, profile_dir: str = "",
 
     Never raises: a handoff failure must not fail the account run.
     """
-    payload = build_handoff(rec, profile_dir=profile_dir,
-                            chrome_bin=chrome_bin)
-    name = handoff_filename(rec["email"], rec.get("ts", ""))
-    path = os.path.join(handoff_dir, name)
+    # D4 (Dec 11 audit): build_handoff indexes rec["email"] etc.
+    # directly, so it used to sit BEFORE the try — a malformed
+    # record raised KeyError out of a function whose docstring
+    # promises never to raise. Build inside the try; catch
+    # Exception, not just OSError, so the promise holds.
     try:
+        payload = build_handoff(rec, profile_dir=profile_dir,
+                                chrome_bin=chrome_bin)
+        name = handoff_filename(rec["email"], rec.get("ts", ""))
+        path = os.path.join(handoff_dir, name)
         os.makedirs(handoff_dir, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
         os.chmod(path, 0o600)
-    except OSError as exc:
-        log.warning("handoff write failed for %s: %s", rec["email"], exc)
+    except Exception as exc:  # noqa: BLE001 - never raises by design
+        log.warning("handoff write failed for %s: %s",
+                    rec.get("email", "?"), exc)
         return None
     return path

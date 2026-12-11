@@ -53,6 +53,13 @@ def test_attempt_timeout_must_be_positive():
         build_config(["--count", "1", "--attempt-timeout", "-5"])
 
 
+def test_email_code_timeout_must_be_positive():
+    with pytest.raises(ValueError):
+        build_config(["--count", "1", "--email-code-timeout", "0"])
+    with pytest.raises(ValueError):
+        build_config(["--count", "1", "--email-code-timeout", "-5"])
+
+
 def test_password_length_bounds():
     with pytest.raises(ValueError):
         build_config(["--password-length", "7"])

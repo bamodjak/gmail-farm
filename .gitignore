@@ -11,6 +11,7 @@ patch_*.py
 probe_*.py
 !probe_dice_link.py
 !probe_dice_branded.py
+!probe_skipvpage.py
 stealth_check.py
 gap*-runbook-*.md
 gap?-*.md
