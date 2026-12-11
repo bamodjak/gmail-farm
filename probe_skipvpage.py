@@ -63,6 +63,7 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import time
 
@@ -78,8 +79,12 @@ FORBIDDEN_PROFILE_MARKER = "vm-warm1"
 # flag opened something the baseline never showed. Kept narrow on
 # purpose: the baseline phone_verification detail already mentions
 # "consent" / "Send SMS" / "Try Again", which must NOT count.
+#
+# "skip" is NOT in this tuple: a bare substring match false-positives
+# on "the skip failed", "skipped", "skipvpage had no effect" and the
+# anchor branch's own "skip_present=False" (helper 514, Dec 11 2026).
+# It is handled structurally by _skip_affordance() below instead.
 AFFORDANCE_MARKERS = (
-    "skip",
     "not now",
     "recovery email",
     "recovery-email",
@@ -87,6 +92,54 @@ AFFORDANCE_MARKERS = (
     "voice call",
     "call me",
 )
+
+# "skip" as a standalone word only: \b excludes "skipped",
+# "skipvpage" and "skip_present" (_ is a word character).
+_SKIP_WORD = re.compile(r"\bskip\b")
+# Failure verbs within ~40 chars AFTER a standalone "skip":
+# "the skip failed", "skip button did nothing", "skip link had no
+# effect", "skip did not work". A Skip control that was found but
+# whose click failed is NOT an affordance here — it matches
+# _try_skip_phone's contract (a click that changes nothing is not
+# a skip) and is a lead for the offline dump comparator, not for
+# this classifier.
+_SKIP_FAILURE_AFTER = re.compile(
+    r"\bskip\b[^.;]{0,40}\b(failed|did not|didn't|didnt|had no effect|"
+    r"no effect|did nothing|did not work|didn't work|didnt work|"
+    r"not found|not present|not offered|not shown|not available|"
+    r"not visible|missing|absent|ineffective|was ignored|ignored)\b")
+# Negation within ~20 chars BEFORE a standalone "skip":
+# "no skip button", "without a skip", "failed skip attempt".
+_SKIP_FAILURE_BEFORE = re.compile(
+    r"\b(no|without|missing|failed|not found)\b[^.;]{0,20}\bskip\b")
+
+
+def _skip_affordance(detail_l: str) -> bool:
+    """True only when the detail shows a Skip control as a distinct,
+    affirmative signal — a live control label, or the anchor branch's
+    own structured flag. False for failure sentences ("the skip
+    failed"), for longer words ("skipped", "skipvpage"), and for the
+    structured negative ("skip_present=False").
+
+    The rule is presence, not attempted use: "Skip button visible"
+    counts (a control the baseline never showed); "skip button did
+    nothing" does not (the control was tried and inert).
+    """
+    # Structured negative vetoes first: the page itself reported no
+    # skip control (anchor branch detail, browser.py:4239).
+    if "skip_present=false" in detail_l or "skip=false" in detail_l:
+        return False
+    # Structured positive: the anchor branch's own signal that a
+    # skip control is present (browser.py:4239/4282).
+    if "skip_present=true" in detail_l or "skip=true" in detail_l:
+        return True
+    if not _SKIP_WORD.search(detail_l):
+        return False
+    if _SKIP_FAILURE_AFTER.search(detail_l):
+        return False
+    if _SKIP_FAILURE_BEFORE.search(detail_l):
+        return False
+    return True
 
 
 def classify_skipvpage_probe(stage: str, detail: str,
@@ -98,10 +151,19 @@ def classify_skipvpage_probe(stage: str, detail: str,
     the requested skipvpage mode (e.g. "ABC"); ``variants_fired`` is
     the subset that actually fired (BrowserResult.skipvpage_fired,
     G2 run 516). Returns the verdict dict.
+
+    The "skip" affordance is structural, not a substring:
+    ``_skip_affordance`` requires a standalone "skip" word (or the
+    ``skip_present=true`` flag) in an affirmative context. The other
+    markers are still plain substrings — see _skip_affordance for
+    why "skip" alone needed the stricter test.
     """
     detail_l = (detail or "").lower()
-    affordance = next((m for m in AFFORDANCE_MARKERS if m in detail_l),
-                      None)
+    if _skip_affordance(detail_l):
+        affordance = "skip"
+    else:
+        affordance = next(
+            (m for m in AFFORDANCE_MARKERS if m in detail_l), None)
     if stage == "created":
         verdict, reason = (
             "SKIP_AFFORDANCE",

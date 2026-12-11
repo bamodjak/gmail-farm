@@ -40,6 +40,108 @@ def test_recovery_email_in_detail_is_affordance():
     assert v["affordance_marker"] == "recovery email"
 
 
+# --- "skip" false positives (helper 514, Dec 11 2026) ---------------
+# The old bare-substring "skip" match fired on all of these. The
+# classifier now requires a standalone "skip" in an affirmative
+# context (see _skip_affordance in probe_skipvpage.py).
+
+def test_skip_failed_sentence_is_not_affordance():
+    v = classify_skipvpage_probe(
+        "phone_verification", "the skip failed", "ABC")
+    assert v["verdict"] == "SAME_WALL"
+    assert v["affordance_marker"] == ""
+
+
+def test_skipped_word_is_not_affordance():
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "skipped — consent page, Send SMS clicked, Try Again only",
+        "BC")
+    assert v["verdict"] == "SAME_WALL"
+    assert v["affordance_marker"] == ""
+
+
+def test_skipvpage_had_no_effect_is_not_affordance():
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "skipvpage had no effect; same QR wall", "A")
+    assert v["verdict"] == "SAME_WALL"
+    assert v["affordance_marker"] == ""
+
+
+def test_skip_present_false_is_not_affordance():
+    # Real anchor-branch detail shape (browser.py:4288):
+    # the page itself reported no skip control.
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "(page: https://accounts.google.com/signup/v2/webcreateaccount "
+        "| skip_present=False | phone field present)", "ABC")
+    assert v["verdict"] == "SAME_WALL"
+    assert v["affordance_marker"] == ""
+
+
+def test_no_skip_button_is_not_affordance():
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "no skip button found on the consent page", "ABC")
+    assert v["verdict"] == "SAME_WALL"
+    assert v["affordance_marker"] == ""
+
+
+def test_skip_button_did_nothing_is_not_affordance():
+    # Found but inert: per _try_skip_phone's contract a click that
+    # changes nothing is not a skip.
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "skip button did nothing when clicked", "ABC")
+    assert v["verdict"] == "SAME_WALL"
+    assert v["affordance_marker"] == ""
+
+
+def test_skipvpage_probe_log_line_is_not_affordance():
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "skipvpage probe B-crossflow: landed on same QR wall", "B")
+    assert v["verdict"] == "SAME_WALL"
+    assert v["affordance_marker"] == ""
+
+
+# --- "skip" true positives (structural signal still fires) -----------
+
+def test_skip_button_visible_is_affordance():
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "Skip button visible on the phone page", "A")
+    assert v["verdict"] == "SKIP_AFFORDANCE"
+    assert v["affordance_marker"] == "skip"
+
+
+def test_skip_clicked_with_advance_is_affordance():
+    # Real anchor-branch detail shape (browser.py:4282): the skip
+    # was clicked AND the page advanced.
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "skip clicked (skip_present=True): page advanced to ToS", "ABC")
+    assert v["verdict"] == "SKIP_AFFORDANCE"
+    assert v["affordance_marker"] == "skip"
+
+
+def test_skip_present_true_is_affordance():
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "phone step url=... skip_present=True", "ABC")
+    assert v["verdict"] == "SKIP_AFFORDANCE"
+    assert v["affordance_marker"] == "skip"
+
+
+def test_quoted_skip_label_is_affordance():
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "'Skip' link found on the verify page", "B")
+    assert v["verdict"] == "SKIP_AFFORDANCE"
+    assert v["affordance_marker"] == "skip"
+
+
 def test_blocked_is_other_not_wall_verdict():
     v = classify_skipvpage_probe("blocked", "unknownerror", "ABC")
     assert v["verdict"] == "OTHER"

@@ -1,11 +1,16 @@
 """Unit tests for probe_dice_branded.classify_dice_branded_probe (pure, no browser)."""
 
+import os
+import stat
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from probe_dice_branded import classify_dice_branded_probe  # noqa: E402
+from probe_dice_branded import (  # noqa: E402
+    classify_dice_branded_probe,
+    is_branded_chrome,
+)
 
 
 def _obs(**overrides):
@@ -68,3 +73,32 @@ def test_redirect_target_recorded_not_verdict():
         redirect_target="https://accounts.google.com/signin/chrome/sync?ssp=1"))
     assert v["verdict"] == "DICE-BRAND-OK"
     assert v["redirect_target"].endswith("signin/chrome/sync?ssp=1")
+
+
+def _write_fake_chrome(tmp_path, body):
+    path = tmp_path / "chrome"
+    path.write_text("#!/bin/sh\n" + body + "\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return str(path)
+
+
+def test_is_branded_chrome_accepts_branded(tmp_path):
+    fake = _write_fake_chrome(
+        tmp_path, 'echo "Google Chrome 139.0.7258.66"')
+    assert is_branded_chrome(fake) is True
+
+
+def test_is_branded_chrome_rejects_chrome_for_testing(tmp_path):
+    # Run 518: "Google Chrome for Testing ..." false-positived on
+    # the old startswith check, so the probe would stage variant B
+    # on the wrong binary.
+    fake = _write_fake_chrome(
+        tmp_path, 'echo "Google Chrome for Testing 158.0.8127.36"')
+    assert is_branded_chrome(fake) is False
+
+
+def test_is_branded_chrome_rejects_chromium_and_failures(tmp_path):
+    fake = _write_fake_chrome(
+        tmp_path, 'echo "Chromium 139.0.7258.66"')
+    assert is_branded_chrome(fake) is False
+    assert is_branded_chrome("/nonexistent/chrome") is False

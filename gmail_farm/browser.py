@@ -1511,7 +1511,8 @@ def create_driver(proxy: str | None = None, headless: bool = True,
                   timezone: str | None = None, engine: str = "chrome",
                   proxy_mode: str = "direct",
                   lang: str | None = None,
-                  *, google_contact: bool = True):
+                  *, google_contact: bool = True,
+                  enable_performance_log: bool = False):
     """Build an anti-detection Chrome WebDriver instance (3 tries).
 
     ``proxy`` is an optional http(s) proxy URL (the CLI --proxy
@@ -1585,6 +1586,13 @@ def create_driver(proxy: str | None = None, headless: bool = True,
     Google host (stealth_check / probe_fingerprint local pages,
     the Yandex-only probe). Default True is fail-closed: a new
     caller that forgets the flag is guarded, not exempt.
+
+    ``enable_performance_log`` (DICE probe, run 518): when True,
+    Chrome starts with ``goog:loggingPrefs`` performance ALL, so
+    ``driver.get_log("performance")`` returns CDP network events.
+    Without it the performance log is empty and a header-observing
+    probe can never see anything. Opt-in only — the farm engine
+    never needs it, so the default is False.
     """
     if google_contact:
         try:
@@ -1675,6 +1683,17 @@ def create_driver(proxy: str | None = None, headless: bool = True,
     if chrome_version:
         _log.info("pinning ChromeDriver to installed Chrome %s",
                   chrome_version)
+    if chrome_bin and not chrome_version:
+        # Finding 5 (two-step audit, Dec 11): a silent fallback to
+        # latest here is exactly the Dec 11 12:50 failure mode
+        # (driver 159 vs Chrome 158, HTTP 500 on every session
+        # creation). When the operator points at a binary, a
+        # version-read failure means the binary is broken — fail
+        # fast with the cause instead of dying later as HTTP 500.
+        raise RuntimeError(
+            "cannot determine Chrome version from "
+            f"{chrome_bin!r} (`<binary> --version` failed); refusing "
+            "silent fallback to latest ChromeDriver")
     for flag in CHROME_FLAGS:
         options.add_argument(flag)
     if mitm_active:
@@ -1722,6 +1741,13 @@ def create_driver(proxy: str | None = None, headless: bool = True,
         options.add_argument(f"--user-agent={ua_string}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
+    if enable_performance_log:
+        # DICE probe (run 518): driver.get_log("performance") is
+        # empty unless Chrome starts with performance logging
+        # enabled — without this the DICE header is unobservable
+        # and _dice_header_seen can only ever return False.
+        options.set_capability("goog:loggingPrefs",
+                               {"performance": "ALL"})
 
     last_err = None
     for _ in range(3):

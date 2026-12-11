@@ -323,6 +323,14 @@ def run_setup_check() -> int:
             # mismatches a pinned chrome-for-testing binary.
             chrome_ver = (_version_number(_chrome_version(chrome_path))
                           if chrome_path else "")
+            if chrome_path and not chrome_ver:
+                # Finding 5 (two-step audit, Dec 11): refuse the
+                # silent fallback to latest — Dec 11 12:50 proved a
+                # mismatched driver fails every session creation.
+                raise RuntimeError(
+                    "cannot read Chrome version from "
+                    f"{chrome_path!r}; refusing silent fallback to "
+                    "latest ChromeDriver")
             manager = (ChromeDriverManager(driver_version=chrome_ver)
                        if chrome_ver else ChromeDriverManager())
             with contextlib.redirect_stdout(io.StringIO()):
@@ -967,9 +975,16 @@ def main(argv: list[str] | None = None) -> int:
                 # invite code. Never for an unverified claim (run 146 rule).
                 if should_write_handoff(stage, verified):
                     chrome_bin, _how = _find_chrome()
-                    write_handoff(rec,
-                                  profile_dir=cfg.profile_dir or "",
-                                  chrome_bin=chrome_bin or "")
+                    handoff_path = write_handoff(
+                        rec, profile_dir=cfg.profile_dir or "",
+                        chrome_bin=chrome_bin or "")
+                    # D4 rider (Dec 11 audit): the caller used to
+                    # ignore the return value, so a failed handoff
+                    # was visible only via the module logger. Log
+                    # the path on success so the chain handoff is
+                    # provable in gmail-farm.log.
+                    if handoff_path:
+                        logger.info("handoff written: %s", handoff_path)
                 # Run 140: a phone-demanded Gmail-add must leave the
                 # anchor recoverable under its real login.
                 _maybe_record_anchor_row(

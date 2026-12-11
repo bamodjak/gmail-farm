@@ -87,7 +87,12 @@ FORBIDDEN_PROFILE_MARKER = "vm-warm1"
 
 def is_branded_chrome(binary_path: str) -> bool:
     """True when ``binary_path --version`` prints a branded
-    ``Google Chrome <version>`` string. Local subprocess only."""
+    ``Google Chrome <version>`` string. Local subprocess only.
+
+    Chrome for Testing prints ``Google Chrome for Testing <version>``
+    and is NOT branded (run 518: the old startswith check
+    false-positived on it, so the probe would have staged variant B
+    on the wrong binary)."""
     try:
         out = subprocess.run(
             [binary_path, "--version"],
@@ -95,7 +100,8 @@ def is_branded_chrome(binary_path: str) -> bool:
         ).stdout.strip()
     except Exception:  # noqa: BLE001 - any launch failure = not branded
         return False
-    return out.startswith("Google Chrome ")
+    return (out.startswith("Google Chrome ")
+            and not out.startswith("Google Chrome for Testing "))
 
 
 def classify_dice_branded_probe(observations: dict) -> dict:
@@ -226,7 +232,12 @@ def run_probe(headless: bool, binary_path: str, dump_dir: str) -> dict:
     enforce_gates()
     driver = None
     try:
-        driver = create_driver(headless=headless, profile_dir=profile_dir)
+        # enable_performance_log=True (run 518): without it
+        # _dice_header_seen can never observe a request header —
+        # get_log("performance") is empty unless Chrome starts with
+        # performance logging enabled.
+        driver = create_driver(headless=headless, profile_dir=profile_dir,
+                               enable_performance_log=True)
         # Step 1 — dry load the DICE WebUI.
         if not _load_page(driver, DICE_WEBUI_URL, tries=3):
             return _finish(driver, observations, dump_dir, stamp)
