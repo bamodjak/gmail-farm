@@ -20,13 +20,14 @@ python-dotenv>=1.0
 # DevicePhoneVerification begin URL. Without it the downgrade fails
 # with "no devicephoneverification/begin URL on the page".
 opencv-python-headless>=4.8
-
-# H25 WebKit probe only (run 372, staged, NOT installed): Playwright
-# drives the WebKit engine — Selenium has no WebKit driver on Linux
-# (SafariDriver is macOS-only). The main gmail_farm engine does NOT
-# use Playwright; only probes/probe_webkit_h25.py imports it.
-# Mint-prep install (no Google contact):
-#   .venv/bin/pip install -r requirements.txt
-#   .venv/bin/python -m playwright install webkit
-#   # as root: .venv/bin/python -m playwright install-deps webkit
-playwright>=1.49
+# H25 WebKit probe (run 372) is STAGED ONLY, not shipped: its only
+# consumer, probes/probe_webkit_h25.py, lives at
+# ~/workspace/goals/gmail-accounts-farm-script/hidden_files/run372-probe_webkit_h25.py
+# (312 lines, never run live) and probes/ is gitignored, so the probe
+# cannot ship in this snapshot. Playwright was dropped from this
+# file (Dec 11 2026) rather than installing a heavy dep with no
+# consumer in the tree — nothing here imports it (the Firefox
+# binary path in browser.py is just a path, not a Playwright
+# import). To restore it when the probe ships: re-add
+# playwright>=1.49 here, copy the staged probe into the tree, and
+# un-ignore it in .gitignore.

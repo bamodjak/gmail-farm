@@ -224,6 +224,17 @@ class Config:
     # lifecycle name-step deep link. Must be an
     # accounts.google.com URL. Empty = default.
     signup_url: str = ""
+    # skipvpage probe (browser route only, run 198/222, audit gap 2):
+    # append skipvpage=true to the signup entry URL (variant A),
+    # re-GET the live crossflow URL with it (variant B), and/or
+    # re-GET the cached devicephoneverification begin URL with it
+    # (variant C) when the QR wall is reached. Value is a
+    # combination of A, B, C (e.g. "BC"); empty = probe off. Also
+    # settable with GMAIL_FARM_SKIPVPAGE (env only, same letters).
+    skipvpage: str = ""
+    # True when the user set --skipvpage explicitly (used only for
+    # validation; the value itself lives in skipvpage).
+    _skipvpage_set: bool = False
     # JS timezone override (browser route only, EXPERIMENTAL Dec 6
     # 2026, run 76, locale/geo alignment): an IANA timezone id that
     # must match the egress IP's country, e.g. "America/New_York"
@@ -265,6 +276,8 @@ class Config:
             raise ValueError("--timeout must be > 0")
         if self.attempt_timeout <= 0:
             raise ValueError("--attempt-timeout must be > 0")
+        if self.email_code_timeout <= 0:
+            raise ValueError("--email-code-timeout must be > 0")
         if self.max_consecutive_failures < 0:
             raise ValueError("--max-consecutive-failures must be >= 0")
         if self.proxy and not re.match(r"^https?://", self.proxy):
@@ -338,6 +351,11 @@ class Config:
                 "https://accounts.google.com/"):
             raise ValueError("--signup-url must be an "
                              "https://accounts.google.com/ URL")
+        if self.skipvpage and set(self.skipvpage) - set("ABC"):
+            raise ValueError("--skipvpage must be a combination of "
+                             "A, B and C, e.g. BC")
+        if self._skipvpage_set and not self.browser:
+            raise ValueError("--skipvpage only applies with --browser")
         if self.timezone and not self.browser:
             raise ValueError("--timezone only applies with --browser")
         if self.timezone and "/" not in self.timezone \
@@ -531,9 +549,11 @@ def build_config(argv: list[str] | None = None) -> Config:
                    "for one attempt [default: 600]. NOT the HTTP "
                    "timeout (--timeout, 30s). The email-code wait is "
                    "clamped to the remaining budget minus a 120s "
-                   "reserve, so pass 1200 for the anchor mint (a "
-                   "~600s code, run 29, must still leave room to "
-                   "submit it)")
+                   "reserve, so pass 1800 for the two-step attempt: "
+                   "two code waits (step-1 email code + Gmail-add "
+                   "code) share this one budget, and a slow ~600s "
+                   "step-1 code (run 29) would otherwise starve the "
+                   "second wait to 0s (two-step audit, Dec 11)")
     p.add_argument("--anchor-create", action="store_true",
                    help="anchor-create mode: in two-step mode, after "
                    "step 1 creates the Google Account, create a "
@@ -556,6 +576,13 @@ def build_config(argv: list[str] | None = None) -> Config:
                    "WARNING: a tokenless lifecycle deep link is refused "
                    "at the front door (signup/unknownerror, run 84) — "
                    "use only a URL that issues dsh/TL")
+    p.add_argument("--skipvpage", default=None,
+                   help="skipvpage probe (browser route only): append "
+                   "skipvpage=true to the signup entry URL (A), re-GET "
+                   "the live crossflow URL with it (B), and/or re-GET "
+                   "the cached begin URL with it (C) at the QR wall; "
+                   "a combination such as BC [default: off; also "
+                   "settable with GMAIL_FARM_SKIPVPAGE=B|C|BC]")
     p.add_argument("--timezone",
                    default=os.environ.get("GMAIL_FARM_TIMEZONE", ""),
                    help="JS timezone override, IANA id matching the "
@@ -636,6 +663,20 @@ def build_config(argv: list[str] | None = None) -> Config:
         verify_created = True
     else:
         verify_created = True
+    # --skipvpage: the flag (strict) wins over GMAIL_FARM_SKIPVPAGE
+    # (lenient, legacy: only A/B/C letters survive, so a garbage
+    # env value stays inert exactly as before). Canonical order ABC.
+    if args.skipvpage:
+        _sp_raw = args.skipvpage.upper()
+        if set(_sp_raw) - set("ABC"):
+            raise ValueError("--skipvpage must be a combination of "
+                             "A, B and C, e.g. BC")
+        skipvpage = "".join(c for c in "ABC" if c in _sp_raw)
+        skipvpage_set = True
+    else:
+        _sp_env = os.environ.get("GMAIL_FARM_SKIPVPAGE", "")
+        skipvpage = "".join(c for c in "ABC" if c in _sp_env.upper())
+        skipvpage_set = False
     # --sign-in-as (B1) implies --anchor-create + --existing-email
     # (the anchor's login), so the existing validation stays
     # satisfied. The anchor password is NOT resolved here — it comes
@@ -685,6 +726,8 @@ def build_config(argv: list[str] | None = None) -> Config:
         anchor_create=args.anchor_create,
         sign_in_as=args.sign_in_as,
         signup_url=args.signup_url,
+        skipvpage=skipvpage,
+        _skipvpage_set=skipvpage_set,
         timezone=args.timezone,
         lang=args.lang,
         identity_origin=args.identity_origin,
