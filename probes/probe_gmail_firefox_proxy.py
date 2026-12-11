@@ -12,6 +12,14 @@ Stops before any phone step; never enters a phone number.
 """
 import json, os, random, string, subprocess, sys, time, urllib.request
 
+# Three-gate guard (guard v2, run 298): this probe drives a remote geckodriver
+# directly (no create_driver) and loads the Google signup page, so
+# enforce all three gates at module level, before any browser is launched.
+# Exits 2 when any gate blocks.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from guard_gates import enforce_gates
+enforce_gates()
+
 PROXY_HOST, PROXY_PORT = "102.244.78.61", 8086
 EXIT_IP = "102.244.78.57"
 GECKO_PORT = 4447

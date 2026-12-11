@@ -94,6 +94,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="log file (default long-warmup.log)")
     args = p.parse_args(argv)
 
+    # Three-gate guard, direct (helper 481, O1 hardening): enforce
+    # here instead of relying only on create_driver's default
+    # google_contact=True, so a future edit adding
+    # google_contact=False cannot silently unguard this warmer.
+    # Exits 2 when any gate blocks. The per-cycle create_driver
+    # guard is kept: it re-evaluates the gates on every cycle.
+    from guard_gates import enforce_gates
+    enforce_gates()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",

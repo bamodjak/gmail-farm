@@ -13,6 +13,14 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gmail_farm.browser import create_driver, close_driver, IPHONE_UA
 
+# Three-gate guard, direct (helper 481, O1 hardening): this script
+# executes at import time with no main(), so enforce here, before
+# the driver build below, instead of relying only on
+# create_driver's default google_contact=True. Exits 2 when any
+# gate blocks.
+from guard_gates import enforce_gates
+enforce_gates()
+
 # JS hook: wrap fetch + XHR so every request/response the page makes
 # (including the RPC fired by "Send SMS") is recorded in
 # window.__netlog with its URL and response body. Installed after the
