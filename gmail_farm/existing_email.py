@@ -65,6 +65,18 @@ IMAP_PORT = 993
 # does not exist on the server is skipped, not an error.
 _SEARCH_FOLDERS = ("INBOX", "Spam", "Junk", "[Gmail]/Spam")
 
+# F4 (Dec 11 audit): after this many completed polls with no code
+# (~60 s live: 12 polls x ~5 s sleep), also SEARCH ALL in INBOX.
+# wait_code SEARCHes UNSEEN only; another client that FETCHes the
+# code mail without PEEK marks it SEEN and the UNSEEN search then
+# never sees it (Dec 5 row-25 candidate: the code arrived, the
+# reader still returned None, mechanism never proven). The fallback
+# re-scans INBOX including SEEN mail, guarded by the same
+# since_epoch Date check (120 s grace) and the per-instance UID
+# seen set, so a stale code from an earlier attempt still cannot
+# be submitted.
+_ALL_SEARCH_AFTER_POLLS = 12
+
 # Google's verification mail for an existing-email signup. Sender is
 # typically no-reply@accounts.google.com; subject "Verify your email
 # address"; body carries "G-123456" or "Your verification code is
@@ -406,6 +418,88 @@ class CockLiCodeReader:
         imap.login(self.address, self.password)
         return imap
 
+    def _scan_uids(self, imap, folder: str, uids,
+                   since_epoch: float,
+                   unparseable: list[str]) -> str | None:
+        """Scan UIDs newest-first for a Google verification code.
+
+        Returns the code, or None. UIDs already in the per-instance
+        seen set are skipped (never re-read). Google-looking mail
+        with no extractable code is recorded in ``unparseable``
+        (the caller raises code_unparseable at the deadline). Mail
+        dated before since_epoch - 120 s is skipped as stale
+        (run 68 guard); a missing/unparseable Date fails open.
+        Shared by the UNSEEN pass and the F4 ALL fallback so the
+        two searches cannot drift apart."""
+        # Newest first (run 144): after a resubmit the inbox holds
+        # two code mails and the older one is superseded — returning
+        # it first submits a dead code and the one-shot guard ends
+        # the attempt.
+        for uid in reversed(uids):
+            key = (f"{folder}:"
+                   f"{uid.decode(errors='replace')}")
+            if key in self._seen:
+                continue
+            self._seen.add(key)
+            try:
+                _t, msg = imap.uid(
+                    "FETCH", uid, "(BODY.PEEK[])")
+            except Exception:
+                continue
+            raw = msg[0][1] if msg and msg[0] else b""
+            if not raw or not looks_like_google_verification(raw):
+                continue
+            # Parse subject/date once per mail, before the stale
+            # check, and reuse in both branches below (run 152
+            # §1.3 C4 gap fix: the stale-check block used to parse
+            # only inside `if since_epoch:`). Subject/date only —
+            # never body text — so no code or PII leaks into the log.
+            _subject = ""
+            _date = ""
+            try:
+                _parsed = email.message_from_bytes(
+                    raw, policy=policy.default)
+                _subject = _parsed.get("Subject", "") or ""
+                _date = _parsed.get("Date", "") or ""
+            except Exception:
+                pass
+            # since_epoch (run 68 bug fix): it was accepted and
+            # ignored, so a stale UNSEEN code mail from an earlier
+            # attempt in the same inbox would be submitted first
+            # (expired -> rejection, and the single-attempt flag
+            # then blocks any retry). Skip mail dated before the
+            # form submit (120 s grace for clock skew); fail open
+            # if no Date.
+            if since_epoch:
+                try:
+                    _dt = email.utils.parsedate_to_datetime(
+                        _date) if _date else None
+                    if _dt is not None:
+                        _epoch = _dt.timestamp()
+                        if _epoch < since_epoch - 120:
+                            self._note(
+                                "skipping stale Google code "
+                                "mail dated",
+                                _date[:40])
+                            continue
+                except Exception:
+                    pass
+            code = extract_google_code(raw)
+            if code:
+                self._note("Google verification code received")
+                return code
+            # Google-looking mail with no extractable code: log
+            # loudly and remember it instead of silently continuing
+            # (run 152 §1.3 C4). The per-instance `seen` set
+            # prevents duplicate appends within and across calls on
+            # this reader.
+            self._note("Google verification mail arrived but "
+                       "no 6-digit code could be extracted:",
+                       _subject[:60], _date[:40])
+            unparseable.append(
+                f"{_subject[:60]} | {_date[:40]}")
+        return None
+
     def wait_code(self, since_epoch: float = 0.0,
                   timeout: float = 600.0) -> str | None:
         """Poll INBOX (then Spam) for Google's verification code until
@@ -414,6 +508,10 @@ class CockLiCodeReader:
         mail is tracked by folder-qualified IMAP UID ("INBOX:123"),
         so an expunge by another client between the step-1 and
         step-2 waits cannot shift a seen mail back into view.
+        F4: after 12 polls with no code, also SEARCH ALL in INBOX —
+        a code mail another client marked SEEN is invisible to the
+        UNSEEN search, and the fallback re-scans it under the same
+        since_epoch guard.
         Returns the 6-digit code, or None on a plain timeout with
         healthy polling and no mail. Raises CodeReadError when the
         failure is diagnosable: 'imap_unreachable' (no IMAP
@@ -466,6 +564,7 @@ class CockLiCodeReader:
                 # after INBOX — a code mail filed there used to read
                 # as "no code arrived".
                 poll_summary: list[str] = []
+                code = None
                 for folder in _SEARCH_FOLDERS:
                     _typ, _d = imap.select(folder)
                     if _typ != "OK":
@@ -481,88 +580,51 @@ class CockLiCodeReader:
                         not in self._seen)
                     poll_summary.append(
                         f"{folder} unseen={len(uids)} new={_new}")
-                    # Newest first (run 144): after a resubmit the
-                    # inbox holds two code mails and the older one is
-                    # superseded - returning it first submits a dead
-                    # code and the one-shot guard ends the attempt.
-                    for uid in reversed(uids):
-                        key = (f"{folder}:"
-                               f"{uid.decode(errors='replace')}")
-                        if key in self._seen:
-                            continue
-                        self._seen.add(key)
-                        try:
-                            _t, msg = imap.uid(
-                                "FETCH", uid, "(BODY.PEEK[])")
-                        except Exception:
-                            continue
-                        raw = msg[0][1] if msg and msg[0] else b""
-                        if not raw or not looks_like_google_verification(raw):
-                            continue
-                        # Parse subject/date once per mail, before the
-                        # stale check, and reuse in both branches below
-                        # (run 152 §1.3 C4 gap fix: the stale-check block
-                        # used to parse only inside `if since_epoch:`).
-                        # Subject/date only - never body text - so no
-                        # code or PII leaks into the log.
-                        _subject = ""
-                        _date = ""
-                        try:
-                            _parsed = email.message_from_bytes(
-                                raw, policy=policy.default)
-                            _subject = _parsed.get("Subject", "") or ""
-                            _date = _parsed.get("Date", "") or ""
-                        except Exception:
-                            pass
-                        # since_epoch (run 68 bug fix): it was accepted and
-                        # ignored, so a stale UNSEEN code mail from an
-                        # earlier attempt in the same inbox would be
-                        # submitted first (expired -> rejection, and the
-                        # single-attempt flag then blocks any retry).
-                        # Skip mail dated before the form submit (120 s
-                        # grace for clock skew); fail open if no Date.
-                        if since_epoch:
-                            try:
-                                _dt = email.utils.parsedate_to_datetime(
-                                    _date) if _date else None
-                                if _dt is not None:
-                                    _epoch = _dt.timestamp()
-                                    if _epoch < since_epoch - 120:
-                                        self._note(
-                                            "skipping stale Google code "
-                                            "mail dated",
-                                            _date[:40])
-                                        continue
-                            except Exception:
-                                pass
-                        code = extract_google_code(raw)
-                        if code:
-                            self._note("Google verification code received")
-                            try:
-                                imap.close()
-                            except Exception:
-                                pass
-                            # D1 (Dec 11 audit): a bare logout() here
-                            # discards a FOUND code — a dead socket on
-                            # the flaky egress raises, the outer poll
-                            # handler swallows it, and the code is
-                            # already in _seen so no later poll re-reads
-                            # it. Logout failure must never lose a code.
-                            try:
-                                imap.logout()
-                            except Exception:
-                                pass
-                            return code
-                        # Google-looking mail with no extractable code:
-                        # log loudly and remember it instead of silently
-                        # continuing (run 152 §1.3 C4). The per-instance
-                        # `seen` set prevents duplicate appends within
-                        # and across calls on this reader.
-                        self._note("Google verification mail arrived but "
-                                   "no 6-digit code could be extracted:",
-                                   _subject[:60], _date[:40])
-                        unparseable.append(
-                            f"{_subject[:60]} | {_date[:40]}")
+                    code = self._scan_uids(
+                        imap, folder, uids, since_epoch, unparseable)
+                    if code:
+                        break
+                if not code and polls >= _ALL_SEARCH_AFTER_POLLS:
+                    # F4 (Dec 11 audit): late-wait fallback — the
+                    # UNSEEN search above cannot see a code mail
+                    # another client already marked SEEN, so re-scan
+                    # INBOX including SEEN mail. Same seen set and
+                    # since_epoch guard as the UNSEEN pass, so a
+                    # stale code still cannot be submitted; pool
+                    # inboxes are near-empty, so the extra FETCHes
+                    # are bounded to the few mails already seen.
+                    _typ, _d = imap.select("INBOX")
+                    if _typ == "OK":
+                        _typ, data = imap.uid("SEARCH", None, "ALL")
+                        all_uids = (data[0].split()
+                                    if data and data[0] else [])
+                        _all_new = sum(
+                            1 for _u in all_uids
+                            if ("INBOX:"
+                                f"{_u.decode(errors='replace')}")
+                            not in self._seen)
+                        poll_summary.append(
+                            f"INBOX all={len(all_uids)} "
+                            f"new={_all_new}")
+                        code = self._scan_uids(
+                            imap, "INBOX", all_uids, since_epoch,
+                            unparseable)
+                if code:
+                    try:
+                        imap.close()
+                    except Exception:
+                        pass
+                    # D1 (Dec 11 audit): a bare logout() here
+                    # discards a FOUND code — a dead socket on
+                    # the flaky egress raises, the outer poll
+                    # handler swallows it, and the code is
+                    # already in _seen so no later poll re-reads
+                    # it. Logout failure must never lose a code.
+                    try:
+                        imap.logout()
+                    except Exception:
+                        pass
+                    return code
                 # One full pass over both folders with no code found:
                 # log it, so the log proves the wait really polled.
                 polls += 1

@@ -313,8 +313,9 @@ class _FakeIMAP:
     property wait_code now relies on. ``mails`` is the INBOX list
     (back-compat); ``folders`` overrides with a full folder map
     ({name: [raw, ...]} auto-UIDs from 101, or [(uid, raw), ...]).
-    All mail is UNSEEN (BODY.PEEK[] never marks Seen). ``select``
-    returns NO for a folder that does not exist."""
+    All mail is UNSEEN (BODY.PEEK[] never marks Seen) unless
+    ``mark_seen`` is called (F4: another client FETCHed without
+    PEEK). ``select`` returns NO for a folder that does not exist."""
 
     def __init__(self, mails, folders=None):
         if folders is None:
@@ -327,13 +328,22 @@ class _FakeIMAP:
                     uid, raw = item
                 else:
                     uid, raw = 101 + i, item
-                entries.append({"uid": uid, "raw": raw})
+                entries.append({"uid": uid, "raw": raw, "seen": False})
             self._folders[name] = entries
         self.mails = list(mails)  # back-compat: INBOX raws
         self._selected = None
         self.fetch_specs = []
         self.store_calls = []
         self.select_calls = []
+        self.search_criteria = []  # F4: criteria of each uid SEARCH
+
+    def mark_seen(self, folder, uid):
+        """Simulate another client marking a mail \\Seen (F4)."""
+        for e in self._folders.get(folder, []):
+            if e["uid"] == uid:
+                e["seen"] = True
+                return
+        raise KeyError((folder, uid))
 
     def _entries(self):
         return self._folders.get(self._selected or "INBOX", [])
@@ -361,6 +371,13 @@ class _FakeIMAP:
     def uid(self, command, *args):
         entries = self._entries()
         if command == "SEARCH":
+            # F4: UNSEEN hides mail another client marked Seen;
+            # ALL returns everything. Record the criteria so tests
+            # can prove the fallback fires late, not on poll 1.
+            criteria = args[1] if len(args) > 1 else "ALL"
+            self.search_criteria.append(criteria)
+            if criteria == "UNSEEN":
+                entries = [e for e in entries if not e["seen"]]
             return ("OK", [b" ".join(str(e["uid"]).encode()
                                      for e in entries)])
         if command == "FETCH":
@@ -640,6 +657,63 @@ def test_wait_code_same_uid_in_inbox_and_spam_no_collision(monkeypatch):
     monkeypatch.setattr(_time, "sleep", lambda _s: None)
     assert reader.wait_code(since_epoch=now - 60, timeout=30) == "111111"
     assert reader.wait_code(since_epoch=now - 60, timeout=0.1) == "222222"
+
+
+# --- F4 (Dec 11 audit): UNSEEN-only fallback (SEARCH ALL) ---
+
+def test_wait_code_fallback_finds_seen_code(monkeypatch):
+    """F4: a code mail another client marked SEEN is invisible to
+    the UNSEEN search; the late-wait ALL fallback must still find
+    it, under the same since_epoch guard."""
+    import time as _time
+    now = 1796000000.0
+    reader, fake = _reader_with_folders(monkeypatch, {
+        "INBOX": [(101, _google_code_mail("444444", now))]})
+    fake.mark_seen("INBOX", 101)
+    monkeypatch.setattr(_time, "sleep", lambda _s: None)
+    assert reader.wait_code(since_epoch=now - 60, timeout=30) == "444444"
+    assert "ALL" in fake.search_criteria
+
+
+def test_wait_code_fallback_skips_stale_seen_code(monkeypatch):
+    """F4: the fallback re-scans SEEN mail, but the run-68 guard
+    still holds — a stale SEEN code mail is skipped, not submitted."""
+    import time as _time
+    now = 1796000000.0
+    reader, fake = _reader_with_folders(monkeypatch, {
+        "INBOX": [(101, _google_code_mail("111111", now - 1000))]})
+    fake.mark_seen("INBOX", 101)
+    monkeypatch.setattr(_time, "sleep", lambda _s: None)
+    assert reader.wait_code(since_epoch=now, timeout=0.1) is None
+
+
+def test_wait_code_fallback_fires_late_not_early(monkeypatch):
+    """F4: with only a SEEN non-Google mail in INBOX, the loop runs
+    to the deadline and the first ALL search must come after 12
+    completed polls — the fallback is late-wait, not poll 1. (13
+    UNSEEN searches precede it: 12 completed polls plus the 13th
+    poll's own UNSEEN search, which runs before the fallback in
+    the same pass.)"""
+    import time as _time
+    reader, fake = _reader_with_folders(monkeypatch, {
+        "INBOX": [(101, META_MAIL)]})
+    fake.mark_seen("INBOX", 101)
+    monkeypatch.setattr(_time, "sleep", lambda _s: None)
+    assert reader.wait_code(since_epoch=0.0, timeout=0.1) is None
+    assert fake.search_criteria.index("ALL") == 13
+
+
+def test_wait_code_fallback_code_not_reread(monkeypatch):
+    """F4: a code found via the ALL fallback joins the per-instance
+    seen set — a second wait must not return it again."""
+    import time as _time
+    now = 1796000000.0
+    reader, fake = _reader_with_folders(monkeypatch, {
+        "INBOX": [(101, _google_code_mail("444444", now))]})
+    fake.mark_seen("INBOX", 101)
+    monkeypatch.setattr(_time, "sleep", lambda _s: None)
+    assert reader.wait_code(since_epoch=now - 60, timeout=30) == "444444"
+    assert reader.wait_code(since_epoch=now - 60, timeout=0.1) is None
 
 
 # --- Dec 11 audit (D1/D2/D3): logout-after-code, atomic pool write,
