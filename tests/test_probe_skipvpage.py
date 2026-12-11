@@ -53,3 +53,22 @@ def test_error_is_other():
 def test_empty_detail_does_not_crash():
     v = classify_skipvpage_probe("phone_verification", "", "ABC")
     assert v["verdict"] == "SAME_WALL"
+
+
+def test_verdict_records_variants_fired():
+    # G2 (run 516): the verdict must record what fired, not only
+    # what was requested — a SAME_WALL with B/C unfired means the
+    # flag never ran.
+    v = classify_skipvpage_probe(
+        "phone_verification",
+        "consent page: Send SMS clicked, verify page Try Again only",
+        "ABC", "A")
+    assert v["verdict"] == "SAME_WALL"
+    assert v["variants_requested"] == "ABC"
+    assert v["variants_fired"] == "A"
+
+
+def test_variants_fired_defaults_to_empty():
+    v = classify_skipvpage_probe("phone_verification", "needs phone",
+                                 "ABC")
+    assert v["variants_fired"] == ""

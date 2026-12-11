@@ -94,6 +94,31 @@ log = logging.getLogger("gmail_farm")
 _stop = False
 
 
+def _mark_anchor_inbox_spent(existing_email: str, pool_path=None) -> None:
+    """D1 (run 516): the existing email is spent as the anchor login
+    once step 1 created the Google Account — mark it in the pool so
+    a later pool run does not pop it again as a fresh inbox. Call
+    only after step-1 success (both callers guarantee it); never on
+    a failed step 1, which leaves the inbox reusable. ``pool_path``
+    is a test hook (default: the repo pool file). Bookkeeping only:
+    failures are logged, never raised. Uses module-level ``log`` —
+    ``logger`` is main()-local.
+    """
+    if not existing_email:
+        return
+    try:
+        from gmail_farm.existing_email import (
+            DEFAULT_POOL_PATH, mark_pool_inbox)
+        marked = mark_pool_inbox(pool_path or DEFAULT_POOL_PATH,
+                                 existing_email)
+    except Exception:  # noqa: BLE001 - bookkeeping only
+        log.exception("could not mark anchor inbox %s spent",
+                      existing_email)
+    else:
+        log.info("anchor inbox %s marked spent: %s",
+                 existing_email, marked)
+
+
 def _record_anchor_account(store, identity, existing_email: str) -> dict:
     """Record the step-1 anchor Google Account under its REAL login.
 
@@ -104,12 +129,17 @@ def _record_anchor_account(store, identity, existing_email: str) -> dict:
     11:24/11:28 UTC, for accounts that never existed). Only call this
     after step 1 was verified created by the browser flow.
     """
-    return store.record(
+    rec = store.record(
         identity, "created",
         "two-step step 1 anchor: Google Account "
         f"created with {existing_email}; Gmail "
         "not added (anchor-create mode)",
         0, email=existing_email)
+    # D1 (run 516): step 1 created the account, so the inbox is
+    # spent as the anchor login — mark it so a later pool run does
+    # not pop it again. Only reachable after verified step-1 success.
+    _mark_anchor_inbox_spent(existing_email)
+    return rec
 
 
 def _maybe_record_anchor_row(store, identity, stage, detail,
@@ -131,6 +161,10 @@ def _maybe_record_anchor_row(store, identity, stage, detail,
     if anchor_create or sign_in_as:
         return
     store.record(identity, stage, detail, 0, email=existing_email)
+    # D1 (run 516): gmail_add_phone means step 1 succeeded and the
+    # anchor exists under this login — mark the inbox spent so a
+    # later pool run does not pop it again as fresh.
+    _mark_anchor_inbox_spent(existing_email)
 
 
 def _on_signal(signum, frame):  # noqa: ARG001

@@ -39,8 +39,10 @@ Verdicts (``classify_skipvpage_probe``, pure, unit-tested):
 
 Whether variants B/C actually fired is visible in gmail-farm.log
 (lines ``skipvpage probe B-crossflow: ...`` /
-``skipvpage probe C-begin: ...`` / ``... skipped — ...``); the
-verdict records the variants REQUESTED, not the ones fired.
+``skipvpage probe C-begin: ...`` / ``... skipped — ...``) and in
+the verdict's ``variants_fired`` field (G2, run 516): the verdict
+records the variants that FIRED, alongside the ones requested.
+A SAME_WALL verdict with B/C unfired means the flag never ran.
 
 Gates: the live path builds its driver through
 ``gmail_farm.browser.create_driver`` with the default
@@ -88,12 +90,14 @@ AFFORDANCE_MARKERS = (
 
 
 def classify_skipvpage_probe(stage: str, detail: str,
-                             variants: str) -> dict:
+                             variants: str,
+                             variants_fired: str = "") -> dict:
     """Pure verdict classifier (unit-tested, no browser needed).
 
     ``stage``/``detail`` come from the BrowserResult; ``variants`` is
-    the requested skipvpage mode (e.g. "ABC"). Returns the verdict
-    dict.
+    the requested skipvpage mode (e.g. "ABC"); ``variants_fired`` is
+    the subset that actually fired (BrowserResult.skipvpage_fired,
+    G2 run 516). Returns the verdict dict.
     """
     detail_l = (detail or "").lower()
     affordance = next((m for m in AFFORDANCE_MARKERS if m in detail_l),
@@ -125,6 +129,7 @@ def classify_skipvpage_probe(stage: str, detail: str,
         "stage": stage,
         "detail": (detail or "")[:500],
         "variants_requested": variants,
+        "variants_fired": variants_fired,
         "affordance_marker": affordance or "",
     }
 
@@ -133,6 +138,13 @@ def run_probe(variant: str, headless: bool, timeout: float,
               profile_dir: str | None, dump_dir: str) -> dict:
     """Live probe. Returns the verdict dict. Raises SystemExit(2) when
     the gates guard blocks the driver build (expected while red)."""
+    # Three-gate guard, direct (run 504, F1 hardening): enforce here
+    # instead of relying only on create_account -> create_driver's
+    # transitive guard, so a future edit adding google_contact=False
+    # cannot silently unguard this probe. Exits 2 when any gate blocks.
+    from guard_gates import enforce_gates
+    enforce_gates()
+
     from gmail_farm.browser import create_account
     from gmail_farm.identities import generate_identity
 
@@ -147,8 +159,9 @@ def run_probe(variant: str, headless: bool, timeout: float,
         profile_dir=profile_dir,
         skipvpage=variant,
     )
-    verdict = classify_skipvpage_probe(result.stage, result.detail,
-                                       variant)
+    verdict = classify_skipvpage_probe(
+        result.stage, result.detail, variant,
+        getattr(result, "skipvpage_fired", ""))
     verdict["stamp"] = stamp
     verdict["probe"] = "skipvpage"
     verdict["identity_username"] = identity.username

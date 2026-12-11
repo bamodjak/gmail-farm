@@ -926,6 +926,11 @@ class BrowserResult:
     # to the SECOND account's identity, so the caller records the
     # right credentials instead of the anchor's.
     identity: Identity | None = None
+    # Which skipvpage variants actually fired this attempt (G2, run
+    # 516): "A" = flag put on the entry URL, "B"/"C" = the re-GET was
+    # issued at the QR wall. "" until a variant fires; the probe
+    # verdict records this, not the variants requested.
+    skipvpage_fired: str = ""
 
 
 def _require_selenium():
@@ -1274,15 +1279,20 @@ def _with_hl(url: str, lang: str | None) -> str:
 def _with_param(url: str, key: str, value: str) -> str:
     """Append (or replace) one query parameter, preserving the rest.
 
-    Same parse_qsl -> dict -> urlencode pattern as ``_with_hl``; the
-    URL is never rebuilt from parts, so TL/dsh/continue tokens pass
-    through unchanged. Pure function (run 198, skipvpage probe).
+    G1 (run 516): parse_qsl keeps blank values and duplicate keys —
+    the old dict() dropped blank params and collapsed duplicates,
+    silently corrupting TL/dsh/continue tokens. The target key is
+    replaced (all its occurrences removed, one appended at the end);
+    every other pair passes through unchanged, in order. Pure
+    function (run 198, skipvpage probe).
     """
     from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
     parts = urlparse(url)
-    query = dict(parse_qsl(parts.query))
-    query[key] = value
-    return urlunparse(parts._replace(query=urlencode(query)))
+    pairs = [(k, v) for k, v in
+             parse_qsl(parts.query, keep_blank_values=True)
+             if k != key]
+    pairs.append((key, value))
+    return urlunparse(parts._replace(query=urlencode(pairs)))
 
 
 def _skipvpage_mode(skipvpage: str) -> str:
@@ -5247,6 +5257,20 @@ def create_account(identity: Identity, phone: str | None = None,
         entry_url = _with_legacy_param(entry_url)
         _log.info("legacy-param rider (run 309 H4): gmb=exp&biz=false "
                   "appended to signup entry URL")
+    # G2 (run 516): which skipvpage variants actually fired. "A"
+    # fires when the flag is put on the entry URL; "B"/"C" fire when
+    # the re-GET is issued at the QR wall below. _sp_result attaches
+    # the fired set to a result before returning it, so the probe
+    # verdict records fired variants, not requested ones. Early
+    # blocked/error returns keep "" (the run died before the wall,
+    # so the verdict is OTHER and claims nothing about the flag).
+    _sp_fired: list[str] = []
+
+    def _sp_result(result: BrowserResult) -> BrowserResult:
+        result.skipvpage_fired = "".join(
+            c for c in "ABC" if c in _sp_fired)
+        return result
+
     # Audit gap 2, variant A: put skipvpage=true on the entry URL
     # itself (the B/C probe blocks below assume it propagates to
     # crossflow — that propagation is the live test's question, not
@@ -5258,6 +5282,7 @@ def create_account(identity: Identity, phone: str | None = None,
         entry_url = _with_param(entry_url, "skipvpage", "true")
         _log.info("skipvpage probe variant A: entry URL carries "
                   "skipvpage=true")
+        _sp_fired.append("A")
     try:
         warm_up_session(driver, deep=warm and bool(profile_dir))
         if warm and not profile_dir:
@@ -5452,9 +5477,9 @@ def create_account(identity: Identity, phone: str | None = None,
                         anchor_email=existing_email or None,
                         timeout=timeout, started=started,
                         email_code_timeout=email_code_timeout)
-                return _claim_created(driver, identity,
+                return _sp_result(_claim_created(driver, identity,
                                       "account home reached",
-                                      gate=(created, detail))
+                                      gate=(created, detail)))
 
             # --- challenge / CAPTCHA page ---
             body = ""
@@ -5989,11 +6014,11 @@ def create_account(identity: Identity, phone: str | None = None,
                 # URL, but a future classifier change must not turn
                 # a phone step into an agree-click.
                 if "devicephoneverification" in url:
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "phone_verification", identity.email,
                         "ToS handler refused a "
                         "devicephoneverification URL "
-                        f"({url})")
+                        f"({url})"))
                 if _click_tos_agree(driver):
                     _log.info("Privacy & Terms accepted")
                     tos_accepted = True
@@ -6122,6 +6147,7 @@ def create_account(identity: Identity, phone: str | None = None,
                 if _sp_target:
                     _log.info("skipvpage probe %s: %s -> %s", _sp_label,
                               url, _sp_target)
+                    _sp_fired.append(_sp_label[0])  # "B" or "C"
                     try:
                         driver.get(_sp_target)
                     except Exception as _exc:  # noqa: BLE001 - read URL anyway
@@ -6169,13 +6195,13 @@ def create_account(identity: Identity, phone: str | None = None,
                 # verification leaves behind.
                 if "qr code" in body:
                     if not qr_pause:
-                        return BrowserResult(
+                        return _sp_result(BrowserResult(
                             "phone_verification", identity.email,
                             "Google requires a QR-code scan on a real "
                             "phone (crossflow verification); qr_pause "
                             "is off, so the attempt is abandoned — "
                             "re-run with --qr-pause to scan the code "
-                            "yourself")
+                            "yourself"))
                     status, detail, qr_path = _pause_for_qr_scan(
                         driver, identity, qr_dir=qr_dir,
                         confirm=qr_confirm)
@@ -6188,8 +6214,8 @@ def create_account(identity: Identity, phone: str | None = None,
                         started = time.monotonic()
                         time.sleep(2)
                         continue
-                    return BrowserResult(
-                        "phone_verification", identity.email, detail)
+                    return _sp_result(BrowserResult(
+                        "phone_verification", identity.email, detail))
                 # A non-QR crossflow variant: fall through to the
                 # normal phone flow.
                 step = "phone"
@@ -6521,13 +6547,13 @@ def create_account(identity: Identity, phone: str | None = None,
                         _log.info("consent probe result: url=%s | "
                                   "body: %s", _probe_url, _probe_body)
                         _save_netlog()
-                        _result = BrowserResult(
+                        _result = _sp_result(BrowserResult(
                             "phone_verification", identity.email,
                             "Consent page has no phone field; clicked "
                             "'Send SMS' once. Next page: "
                             f"{_probe_url} | {_probe_body} | verify page "
                             "proven static over 300 s (run 60) | "
-                            f"Try Again: {_retry_outcome}")
+                            f"Try Again: {_retry_outcome}"))
                         return _result
                     except Exception as _exc:  # noqa: BLE001
                         _log.warning("consent probe failed: %s", _exc)
@@ -6539,9 +6565,9 @@ def create_account(identity: Identity, phone: str | None = None,
                         return result
                 if _try_skip_phone(driver):
                     created, detail = _verify_created(driver)
-                    return _claim_created(driver, identity,
+                    return _sp_result(_claim_created(driver, identity,
                                           "phone step skipped",
-                                          gate=(created, detail))
+                                          gate=(created, detail)))
                 # RECOVERY-EMAIL VARIANT (run 182, run 178 §4.3):
                 # phone optional + recovery-email field. One shot
                 # per attempt; only in existing-email mode (the
@@ -6553,12 +6579,12 @@ def create_account(identity: Identity, phone: str | None = None,
                         continue
                 import re as _re3
                 _snippet = _re3.sub(r"\s+", " ", body)[:300]
-                return BrowserResult(
+                return _sp_result(BrowserResult(
                     "phone_verification", identity.email,
                     "Google requires a phone number and the skip failed; "
                     "no number was supplied, attempt abandoned — re-run "
                     "with --phone +<your number> to use your own number "
-                    f"(page: {url} | {_snippet})")
+                    f"(page: {url} | {_snippet})"))
 
             # --- unknown step: try an explicit skip, else report ---
             if _try_skip_phone(driver):
@@ -6580,13 +6606,13 @@ def create_account(identity: Identity, phone: str | None = None,
                 # upgrade blocked -> created, never the reverse.
                 tos_accepted = False
                 created, detail = _probe_post_tos_home(driver, lang)
-                return _claim_created(driver, identity,
+                return _sp_result(_claim_created(driver, identity,
                                       "post-ToS myaccount probe",
-                                      gate=(created, detail))
+                                      gate=(created, detail)))
             created, detail = _verify_created(driver)
-            return _claim_created(driver, identity,
+            return _sp_result(_claim_created(driver, identity,
                                   "phone step skipped (unknown step)",
-                                  gate=(created, detail))
+                                  gate=(created, detail)))
         # Re-read the URL fresh: `url` was captured at the top of
         # the last iteration, before the downgrade's navigations —
         # it used to report the crossflow URL even when the tab was
@@ -6596,10 +6622,10 @@ def create_account(identity: Identity, phone: str | None = None,
             _final_url = driver.current_url or url
         except Exception:  # noqa: BLE001 - driver may be dead
             _final_url = url
-        return BrowserResult("blocked", identity.email,
-                             f"too many steps without finishing ({_final_url})")
+        return _sp_result(BrowserResult("blocked", identity.email,
+                             f"too many steps without finishing ({_final_url})"))
     except Exception as e:  # noqa: BLE001 - stage it, don't crash
-        return BrowserResult("error", identity.email, f"{type(e).__name__}: {e}"[:300])
+        return _sp_result(BrowserResult("error", identity.email, f"{type(e).__name__}: {e}"[:300]))
     finally:
         if keep_browser_open:
             _log.info("stop-at-consent: leaving the browser OPEN on the "
