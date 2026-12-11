@@ -66,7 +66,8 @@ IMAP_PORT = 993
 _SEARCH_FOLDERS = ("INBOX", "Spam", "Junk", "[Gmail]/Spam")
 
 # F4 (Dec 11 audit): after this many completed polls with no code
-# (~60 s live: 12 polls x ~5 s sleep), also SEARCH ALL in INBOX.
+# (~60 s live: 12 polls x ~5 s sleep), also SEARCH ALL in every
+# search folder (INBOX, Spam, Junk, [Gmail]/Spam).
 # wait_code SEARCHes UNSEEN only; another client that FETCHes the
 # code mail without PEEK marks it SEEN and the UNSEEN search then
 # never sees it (Dec 5 row-25 candidate: the code arrived, the
@@ -508,10 +509,10 @@ class CockLiCodeReader:
         mail is tracked by folder-qualified IMAP UID ("INBOX:123"),
         so an expunge by another client between the step-1 and
         step-2 waits cannot shift a seen mail back into view.
-        F4: after 12 polls with no code, also SEARCH ALL in INBOX —
-        a code mail another client marked SEEN is invisible to the
-        UNSEEN search, and the fallback re-scans it under the same
-        since_epoch guard.
+        F4: after 12 polls with no code, also SEARCH ALL in every
+        search folder — a code mail another client marked SEEN is
+        invisible to the UNSEEN search, and the fallback re-scans
+        it under the same since_epoch guard.
         Returns the 6-digit code, or None on a plain timeout with
         healthy polling and no mail. Raises CodeReadError when the
         failure is diagnosable: 'imap_unreachable' (no IMAP
@@ -585,30 +586,35 @@ class CockLiCodeReader:
                     if code:
                         break
                 if not code and polls >= _ALL_SEARCH_AFTER_POLLS:
-                    # F4 (Dec 11 audit): late-wait fallback — the
-                    # UNSEEN search above cannot see a code mail
-                    # another client already marked SEEN, so re-scan
-                    # INBOX including SEEN mail. Same seen set and
-                    # since_epoch guard as the UNSEEN pass, so a
-                    # stale code still cannot be submitted; pool
-                    # inboxes are near-empty, so the extra FETCHes
-                    # are bounded to the few mails already seen.
-                    _typ, _d = imap.select("INBOX")
-                    if _typ == "OK":
+                    # F4 (Dec 11 audit, extended Dec 11 run 21:35):
+                    # late-wait fallback — the UNSEEN search above
+                    # cannot see a code mail another client already
+                    # marked SEEN, so re-scan ALL folders including
+                    # SEEN mail. Same seen set and since_epoch guard
+                    # as the UNSEEN pass, so a stale code still
+                    # cannot be submitted; pool inboxes are
+                    # near-empty, so the extra FETCHes are bounded
+                    # to the few mails already seen.
+                    for folder in _SEARCH_FOLDERS:
+                        _typ, _d = imap.select(folder)
+                        if _typ != "OK":
+                            continue  # no such folder on this server
                         _typ, data = imap.uid("SEARCH", None, "ALL")
                         all_uids = (data[0].split()
                                     if data and data[0] else [])
                         _all_new = sum(
                             1 for _u in all_uids
-                            if ("INBOX:"
+                            if (f"{folder}:"
                                 f"{_u.decode(errors='replace')}")
                             not in self._seen)
                         poll_summary.append(
-                            f"INBOX all={len(all_uids)} "
+                            f"{folder} all={len(all_uids)} "
                             f"new={_all_new}")
                         code = self._scan_uids(
-                            imap, "INBOX", all_uids, since_epoch,
+                            imap, folder, all_uids, since_epoch,
                             unparseable)
+                        if code:
+                            break
                 if code:
                     try:
                         imap.close()
