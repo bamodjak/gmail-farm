@@ -5309,9 +5309,13 @@ def create_account(identity: Identity, phone: str | None = None,
     # fires when the flag is put on the entry URL; "B"/"C" fire when
     # the re-GET is issued at the QR wall below. _sp_result attaches
     # the fired set to a result before returning it, so the probe
-    # verdict records fired variants, not requested ones. Early
-    # blocked/error returns keep "" (the run died before the wall,
-    # so the verdict is OTHER and claims nothing about the flag).
+    # verdict records fired variants, not requested ones. M3 (run
+    # 523 audit): EVERY return in create_account goes through
+    # _sp_result, including pre-wall deaths -- the fired field must
+    # be truthful ("A" fired at entry) even when the run died before
+    # the wall. The verdict still claims nothing about the flag for
+    # those runs: the probe classifier keys the verdict on stage
+    # (blocked/error -> OTHER), not on the fired set.
     _sp_fired: list[str] = []
 
     def _sp_result(result: BrowserResult) -> BrowserResult:
@@ -5353,22 +5357,22 @@ def create_account(identity: Identity, phone: str | None = None,
                     # entry must NOT fall back to direct signup —
                     # that would silently convert the test into a
                     # control (VOID V9). Abort instead.
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "error", identity.email,
                         "entry point dice failed (no fallback: a "
-                        "direct load would void the DICE test)")
+                        "direct load would void the DICE test)"))
                 _log.warning("entry point %s failed; falling back to "
                              "direct signup", entry_point)
                 if not _load_page(driver, entry_url, tries=5):
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "error", identity.email,
                         "signup page did not load after 5 tries "
-                        "(network-error page — proxy/egress blip?)")
+                        "(network-error page — proxy/egress blip?)"))
         elif not _load_page(driver, entry_url, tries=5):
-            return BrowserResult(
+            return _sp_result(BrowserResult(
                 "error", identity.email,
                 "signup page did not load after 5 tries "
-                "(network-error page — proxy/egress blip?)")
+                "(network-error page — proxy/egress blip?)"))
         time.sleep(2)
 
         # Effective entry URL for unknownerror recovery (run 391 §2.3):
@@ -5396,10 +5400,10 @@ def create_account(identity: Identity, phone: str | None = None,
             else:
                 _log.error("v3b verify: FAIL (contaminated) %s",
                            _v3b_probe)
-                return BrowserResult(
+                return _sp_result(BrowserResult(
                     "error", identity.email,
                     "v3b webdriver-hide verify failed "
-                    "(contaminated — hide did not take)")
+                    "(contaminated — hide did not take)"))
 
         error_page_retries = 0
         downgrade_rounds = 0
@@ -5455,16 +5459,16 @@ def create_account(identity: Identity, phone: str | None = None,
             # Attempt deadline: abort instead of hanging forever when
             # the proxy stalls or the renderer stops responding.
             if time.monotonic() - started > timeout:
-                return BrowserResult(
+                return _sp_result(BrowserResult(
                     "error", identity.email,
-                    f"attempt timed out after {timeout:.0f}s")
+                    f"attempt timed out after {timeout:.0f}s"))
             # Driver health: if Chrome/ChromeDriver died, stop now
             # instead of looping on dead lookups until the timeout.
             try:
                 url = driver.current_url or ""
             except Exception as e:  # noqa: BLE001 - driver is dead
-                return BrowserResult("error", identity.email,
-                                     f"browser died: {type(e).__name__}")
+                return _sp_result(BrowserResult("error", identity.email,
+                                     f"browser died: {type(e).__name__}"))
 
             # --- transient network-error page (flaky proxy/egress) ---
             # Chrome sometimes shows "This site can't be reached"
@@ -5474,10 +5478,10 @@ def create_account(identity: Identity, phone: str | None = None,
             # Google decision.
             if _is_error_page(driver):
                 if error_page_retries >= 3:
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "error", identity.email,
                         "signup page kept showing a network-error page "
-                        "(proxy/egress blip) after 3 reloads")
+                        "(proxy/egress blip) after 3 reloads"))
                 error_page_retries += 1
                 _log.warning("network-error page; reloading (%d/3)",
                              error_page_retries)
@@ -5530,7 +5534,7 @@ def create_account(identity: Identity, phone: str | None = None,
                         timeout=timeout, started=started,
                         email_code_timeout=email_code_timeout)
                     _add_result.step1_done = True
-                    return _add_result
+                    return _sp_result(_add_result)
                 return _sp_result(_claim_created(driver, identity,
                                       "account home reached",
                                       gate=(created, detail)))
@@ -5543,8 +5547,8 @@ def create_account(identity: Identity, phone: str | None = None,
                 pass
             if ("recaptcha" in body or "are you a robot" in body
                     or "unusual traffic" in body):
-                return BrowserResult("blocked", identity.email,
-                                     f"blocked by a challenge page ({url})")
+                return _sp_result(BrowserResult("blocked", identity.email,
+                                     f"blocked by a challenge page ({url})"))
 
             # Step dispatch is URL-first (the step slug is in the URL);
             # element detection is the fallback for pages whose URL
@@ -5636,10 +5640,10 @@ def create_account(identity: Identity, phone: str | None = None,
                     and step not in ("crossflowverification", "")):
                 import re as _re2
                 _snippet = _re2.sub(r"\s+", " ", body)[:300]
-                return BrowserResult(
+                return _sp_result(BrowserResult(
                     "blocked", identity.email,
                     f"stuck on the {step or 'unknown'} step "
-                    f"(4 visits, no advance): {url} | {_snippet}")
+                    f"(4 visits, no advance): {url} | {_snippet}"))
 
             # --- front-door unknownerror recovery (run 84 §5) ---
             # Only when NO form was ever seen in this attempt: the
@@ -5648,11 +5652,11 @@ def create_account(identity: Identity, phone: str | None = None,
             # the landings named. Never after commit-time error/1.
             if step == "unknownerror" and not form_step_seen:
                 if error_recovery_tried:
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
                         f"front-door unknownerror "
                         f"({_token_presence(url)}): recovery already "
-                        f"tried this attempt ({url})")
+                        f"tried this attempt ({url})"))
                 error_recovery_tried = True
                 _recovered, _rec_detail = _try_unknownerror_recovery(
                     driver, effective_entry_url)
@@ -5663,7 +5667,7 @@ def create_account(identity: Identity, phone: str | None = None,
                     same_step_count = 0
                     time.sleep(2)
                     continue
-                return BrowserResult("blocked", identity.email, _rec_detail)
+                return _sp_result(BrowserResult("blocked", identity.email, _rec_detail))
 
             # --- name step ---
             if step == "name":
@@ -5674,8 +5678,8 @@ def create_account(identity: Identity, phone: str | None = None,
                                             ("xpath",
                                              "//input[@name='lastName']")])
                 if not first or not last:
-                    return BrowserResult("blocked", identity.email,
-                                         "name fields not found (form changed?)")
+                    return _sp_result(BrowserResult("blocked", identity.email,
+                                         "name fields not found (form changed?)"))
                 for _el in (first, last):
                     try:
                         _el.clear()
@@ -5684,8 +5688,8 @@ def create_account(identity: Identity, phone: str | None = None,
                 human_typing(first, identity.first_name)
                 human_typing(last, identity.last_name)
                 if not _click_next(driver):
-                    return BrowserResult("blocked", identity.email,
-                                         "Next button not found after name")
+                    return _sp_result(BrowserResult("blocked", identity.email,
+                                         "Next button not found after name"))
                 time.sleep(2)
                 continue
 
@@ -5693,8 +5697,8 @@ def create_account(identity: Identity, phone: str | None = None,
             if step == "birthdaygender":
                 _select_month_gender(driver, identity)
                 if not _click_next(driver):
-                    return BrowserResult("blocked", identity.email,
-                                         "Next button not found after birthday")
+                    return _sp_result(BrowserResult("blocked", identity.email,
+                                         "Next button not found after birthday"))
                 time.sleep(2)
                 if "birthdaygender" in driver.current_url:
                     errors = [ln for ln in body.split("\n")
@@ -5732,11 +5736,11 @@ def create_account(identity: Identity, phone: str | None = None,
                                   " | ".join(_desc))
                     except Exception as _exc:  # noqa: BLE001 - best-effort
                         _log.warning("birthday diagnostics failed: %s", _exc)
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
                         "birthday step did not advance: "
                         + ("; ".join(errors) if errors
-                           else "validation error"))
+                           else "validation error")))
                 continue
 
             # --- "use your existing email" page ---
@@ -5752,17 +5756,17 @@ def create_account(identity: Identity, phone: str | None = None,
                     if _fill_existing_email(driver, existing_email):
                         time.sleep(2)
                         continue
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
                         "two-step: email field not found on the "
-                        f"'use your existing email' page ({url})")
+                        f"'use your existing email' page ({url})"))
                 if _switch_to_gmail_address(driver):
                     time.sleep(2)
                     continue
-                return BrowserResult(
+                return _sp_result(BrowserResult(
                     "blocked", identity.email,
                     "stuck on the 'use your existing email' page "
-                    f"({url})")
+                    f"({url})"))
 
             # --- email verification-code step (two-step mode only) ---
             # "verifyemail" routes here too (run 285): it is the same
@@ -5771,15 +5775,15 @@ def create_account(identity: Identity, phone: str | None = None,
             # died as "stuck on the verifyemail step".
             if step in ("emailcode", "verifyemail"):
                 if not existing_email or email_code_reader is None:
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
                         "email-code step reached but no existing-email "
-                        "reader is configured")
+                        "reader is configured"))
                 if email_code_tried:
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
                         "email-code step: code already tried once, "
-                        "still on the code page (wrong code or expired)")
+                        "still on the code page (wrong code or expired)"))
                 email_code_tried = True
                 if not email_code_since:
                     # F2 (run 285, supersedes run 220's time.time()
@@ -5807,14 +5811,14 @@ def create_account(identity: Identity, phone: str | None = None,
                 code_wait = _clamp_code_wait(
                     email_code_timeout, timeout, started)
                 if code_wait <= 0:
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
                         "two-step: attempt budget nearly exhausted "
                         f"({time.monotonic() - started:.0f}s elapsed of "
                         f"{timeout:.0f}s) before the email-code wait; "
                         "not waiting for a code that could not be "
                         "submitted in time (pass --attempt-timeout "
-                        "1200 for a slow inbox)")
+                        "1200 for a slow inbox)"))
                 _log.info("two-step: waiting up to %.0fs for Google's "
                           "verification code in %s (clamped from %.0fs "
                           "by the %.0fs attempt budget)",
@@ -5825,28 +5829,28 @@ def create_account(identity: Identity, phone: str | None = None,
                         since_epoch=email_code_since,
                         timeout=code_wait)
                 except CodeReadError as exc:  # noqa: BLE001 - stage it
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "error", identity.email,
                         f"two-step: code reader {exc.kind}: "
-                        f"{exc.detail}"[:200])
+                        f"{exc.detail}"[:200]))
                 except Exception as exc:  # noqa: BLE001 - stage it
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "error", identity.email,
-                        f"two-step: code reader failed: {exc}"[:200])
+                        f"two-step: code reader failed: {exc}"[:200]))
                 if not code:
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
                         "two-step: no Google verification code arrived "
                         f"in {existing_email} within "
-                        f"{int(code_wait)}s")
+                        f"{int(code_wait)}s"))
                 _log.info("two-step: code received, submitting")
                 if _fill_email_code(driver, code):
                     time.sleep(2)
                     continue
-                return BrowserResult(
+                return _sp_result(BrowserResult(
                     "blocked", identity.email,
                     "two-step: code field not found on the "
-                    "verification page")
+                    "verification page"))
 
             # --- username step ---
             if step == "username":
@@ -5856,10 +5860,10 @@ def create_account(identity: Identity, phone: str | None = None,
                     if _click_use_existing_email(driver):
                         time.sleep(2)
                         continue
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
                         "two-step: 'Use your existing email' not found "
-                        f"on the username step ({url})")
+                        f"on the username step ({url})"))
                 # Robust find (Antigravity pattern, 2026-12-01): try
                 # every locator on each poll tick for up to 20s, so a
                 # late-rendered field is found as soon as ANY matches.
@@ -5932,9 +5936,9 @@ def create_account(identity: Identity, phone: str | None = None,
                                  + " ".join(_desc))
                     except Exception as _exc:
                         _log.warning("username diagnostics failed: %s", _exc)
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
-                        f"username field not found (page: {url}){_diag}")
+                        f"username field not found (page: {url}){_diag}"))
                 # A rejected username stays on this page with a "taken"
                 # message. Refilling the SAME name would loop forever,
                 # so mutate it (fresh random suffix) and retry.
@@ -6024,8 +6028,8 @@ def create_account(identity: Identity, phone: str | None = None,
                         pass
                     human_typing(confirm, identity.password)
                 if not _click_next(driver):
-                    return BrowserResult("blocked", identity.email,
-                                         "Next button not found after username")
+                    return _sp_result(BrowserResult("blocked", identity.email,
+                                         "Next button not found after username"))
                 time.sleep(2)
                 continue
 
@@ -6040,9 +6044,9 @@ def create_account(identity: Identity, phone: str | None = None,
                                                ("xpath",
                                                 "//input[@name='ConfirmPasswd']")])
                 if passwd is None and confirm is None:
-                    return BrowserResult(
+                    return _sp_result(BrowserResult(
                         "blocked", identity.email,
-                        f"password fields not found (page: {url})")
+                        f"password fields not found (page: {url})"))
                 for _el in (passwd, confirm):
                     if _el is not None:
                         try:
@@ -6054,8 +6058,8 @@ def create_account(identity: Identity, phone: str | None = None,
                 if confirm is not None:
                     human_typing(confirm, identity.password)
                 if not _click_next(driver):
-                    return BrowserResult("blocked", identity.email,
-                                         "Next button not found after password")
+                    return _sp_result(BrowserResult("blocked", identity.email,
+                                         "Next button not found after password"))
                 time.sleep(2)
                 continue
 
@@ -6078,10 +6082,10 @@ def create_account(identity: Identity, phone: str | None = None,
                     tos_accepted = True
                     time.sleep(2)
                     continue
-                return BrowserResult(
+                return _sp_result(BrowserResult(
                     "blocked", identity.email,
                     "'I agree' button not found on the Privacy & "
-                    f"Terms page ({url})")
+                    f"Terms page ({url})"))
 
             # --- crossflow verification (QR-code phone check) ---
             if step == "crossflowverification":
@@ -6377,12 +6381,12 @@ def create_account(identity: Identity, phone: str | None = None,
                         # has not advanced — one observation pass is
                         # enough.
                         keep_browser_open = True
-                        return BrowserResult(
+                        return _sp_result(BrowserResult(
                             "consent", identity.email,
                             "consent page still showing after the "
                             "SMS was sent; open this URL on the "
                             "phone in Chrome to retry: "
-                            f"{url}")
+                            f"{url}"))
                     import sys as _sys
                     _log.info("STOP-AT-CONSENT: consent page "
                               "reached — URL: %s", url)
@@ -6411,11 +6415,11 @@ def create_account(identity: Identity, phone: str | None = None,
                         # No one can press Enter: hand the URL over
                         # and stop, as before.
                         keep_browser_open = True
-                        return BrowserResult(
+                        return _sp_result(BrowserResult(
                             "consent", identity.email,
                             "consent page reached (stop-at-consent); "
                             "open this URL on the phone in Chrome: "
-                            f"{url}")
+                            f"{url}"))
                     try:
                         _answer = input(
                             "Press Enter once you have sent the text "
@@ -6424,11 +6428,11 @@ def create_account(identity: Identity, phone: str | None = None,
                         _answer = "abort"
                     if _answer in ("abort", "quit", "exit", "q", "no"):
                         keep_browser_open = True
-                        return BrowserResult(
+                        return _sp_result(BrowserResult(
                             "consent", identity.email,
                             "consent page reached (stop-at-consent); "
                             "user stopped here — open this URL on "
-                            f"the phone in Chrome: {url}")
+                            f"the phone in Chrome: {url}"))
                     # The user sent the SMS. The waiting time is
                     # theirs, not the attempt's — restart the
                     # attempt clock (as the QR pause does), reset
@@ -6616,7 +6620,7 @@ def create_account(identity: Identity, phone: str | None = None,
                                            identity=identity)
                     if result is not None:
                         result.email = identity.email
-                        return result
+                        return _sp_result(result)
                 if _try_skip_phone(driver):
                     created, detail = _verify_created(driver)
                     return _sp_result(_claim_created(driver, identity,

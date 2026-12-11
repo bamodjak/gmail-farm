@@ -174,3 +174,25 @@ def test_variants_fired_defaults_to_empty():
     v = classify_skipvpage_probe("phone_verification", "needs phone",
                                  "ABC")
     assert v["variants_fired"] == ""
+
+
+def test_run_probe_driver_failure_emits_other_verdict(monkeypatch, tmp_path):
+    """M4: a driver-build failure still emits an OTHER verdict JSON
+    instead of a bare traceback."""
+    import guard_gates
+    import gmail_farm.browser as browser_mod
+    import probe_skipvpage
+
+    monkeypatch.setattr(guard_gates, "enforce_gates", lambda: None)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("chromedriver mismatch")
+
+    monkeypatch.setattr(browser_mod, "create_account", _boom)
+    verdict = probe_skipvpage.run_probe(
+        "A", headless=True, timeout=60, profile_dir=None,
+        dump_dir=str(tmp_path))
+    assert verdict["verdict"] == "OTHER"
+    assert "driver build failed" in verdict["detail"]
+    assert verdict["variants_fired"] == ""
+    assert verdict["probe"] == "skipvpage"

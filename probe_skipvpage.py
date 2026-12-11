@@ -212,15 +212,28 @@ def run_probe(variant: str, headless: bool, timeout: float,
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     identity = generate_identity(random.Random())
-    result = create_account(
-        identity,
-        headless=headless,
-        timeout=timeout,
-        qr_pause=False,          # never hang waiting on stdin
-        qr_downgrade=True,       # baseline behaviour, unchanged
-        profile_dir=profile_dir,
-        skipvpage=variant,
-    )
+    try:
+        result = create_account(
+            identity,
+            headless=headless,
+            timeout=timeout,
+            qr_pause=False,          # never hang waiting on stdin
+            qr_downgrade=True,       # baseline behaviour, unchanged
+            profile_dir=profile_dir,
+            skipvpage=variant,
+        )
+    except Exception as exc:  # noqa: BLE001 - M4: a driver-build
+        # failure (e.g. ChromeDriver/Chrome mismatch) must still emit
+        # an OTHER verdict JSON instead of a bare traceback.
+        # SystemExit from enforce_gates (gates red) is NOT caught:
+        # the guard still blocks.
+        verdict = classify_skipvpage_probe(
+            "error", "driver build failed: %s" % exc, variant, "")
+        verdict["stamp"] = stamp
+        verdict["probe"] = "skipvpage"
+        verdict["identity_username"] = identity.username
+        verdict["identity_summary"] = identity.public_summary()
+        return verdict
     verdict = classify_skipvpage_probe(
         result.stage, result.detail, variant,
         getattr(result, "skipvpage_fired", ""))

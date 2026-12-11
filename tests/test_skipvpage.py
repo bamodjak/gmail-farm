@@ -158,3 +158,55 @@ def test_variant_a_composes_with_signup_url_override():
     params = _params(out)
     assert params["skipvpage"] == "true"
     assert params["dsh"] == "S-1"
+
+
+def _returns_in_create_account():
+    """All `return` statements directly in create_account (not inside
+    nested defs/lambdas), via AST."""
+    import ast
+
+    root = Path(__file__).resolve().parents[1] / "gmail_farm" / "browser.py"
+    tree = ast.parse(root.read_text(), filename=str(root))
+    func = next(n for n in tree.body
+                if isinstance(n, ast.FunctionDef)
+                and n.name == "create_account")
+    returns = []
+
+    def visit(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                  ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(child, ast.Return):
+                returns.append(child)
+            visit(child)
+
+    visit(func)
+    return returns
+
+
+def test_create_account_returns_go_through_sp_result():
+    """M3: every BrowserResult-valued return in create_account is
+    wrapped in _sp_result, so skipvpage_fired is truthful even on
+    pre-wall deaths. Allowed unwrapped forms: the delegated
+    _create_from_anchor_session call (owns its own result), the
+    already-wrapped _result local, and bare returns."""
+    import ast
+
+    for ret in _returns_in_create_account():
+        value = ret.value
+        if value is None:
+            continue
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            assert value.func.id in (
+                "_sp_result", "_create_from_anchor_session"), (
+                "unwrapped call return at line %s: %s"
+                % (ret.lineno, value.func.id))
+        elif isinstance(value, ast.Name):
+            assert value.id == "_result", (
+                "unwrapped name return at line %s: %s"
+                % (ret.lineno, value.id))
+        else:
+            raise AssertionError(
+                "unwrapped return at line %s: %s"
+                % (ret.lineno, ast.dump(value)[:120]))

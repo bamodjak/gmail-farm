@@ -42,17 +42,28 @@ import base64
 import email
 import imaplib
 import json
+import logging
 import os
 import re
 import socket
 import ssl
+import tempfile
 import time
 from email import policy
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_POOL_PATH = os.path.expanduser(
     "~/workspace/cockli-test/pool.json")
 IMAP_HOST = "mail.cock.li"
 IMAP_PORT = 993
+
+# Folders polled for the code, in order (run 464): INBOX first
+# (existing behaviour), then Spam — a code mail filed as spam used
+# to read as "no code arrived". L1: also "Junk" (cock.li/airmail
+# spam folder) and "[Gmail]/Spam" (Gmail IMAP name). A folder that
+# does not exist on the server is skipped, not an error.
+_SEARCH_FOLDERS = ("INBOX", "Spam", "Junk", "[Gmail]/Spam")
 
 # Google's verification mail for an existing-email signup. Sender is
 # typically no-reply@accounts.google.com; subject "Verify your email
@@ -65,6 +76,23 @@ _CODE_PATTERNS = (
     re.compile(r"confirm[^0-9]{0,60}?(\d{6})", re.I),
     re.compile(r"\b(\d{6})\b"),
 )
+
+
+class CodeReadError(Exception):
+    """wait_code failed in a way 'no code arrived' cannot describe.
+
+    kind is 'imap_unreachable' (no IMAP connection ever succeeded),
+    'imap_poll_unstable' (connected at least once, but no poll ever
+    completed — every later connect or poll failed, i.e. the
+    transport died mid-wait, not "Google never sent a code"), or
+    'code_unparseable' (a Google verification mail arrived but no
+    6-digit code could be extracted from it). Callers stage this as
+    'error', not 'blocked: no code arrived'."""
+
+    def __init__(self, kind: str, detail: str = "") -> None:
+        super().__init__(detail or kind)
+        self.kind = kind
+        self.detail = detail
 
 
 def _strip_html(text: str) -> str:
@@ -161,32 +189,146 @@ def lookup_password(pool_path: str, address: str) -> str | None:
     return None
 
 
+def _atomic_write_json(path: str, data) -> None:
+    """Write JSON atomically: tmp file in the same dir + os.replace.
+
+    A plain ``open(path, "w")`` truncates first, so a failure between
+    truncate and dump (disk full, VM replacement, crash) leaves a
+    0-byte pool file and every later pool operation fails (D2/D3,
+    Dec 11 audit). With replace, the file is either fully replaced
+    or untouched. Raises OSError on failure; the tmp file is removed.
+    """
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".pool-",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def pop_pool_inbox(pool_path: str = DEFAULT_POOL_PATH) -> tuple[str, str]:
     """Take the next pool inbox not yet spent as a Google Account's
     primary email, mark it spent, and return (address, password).
-    Raises RuntimeError when the pool is exhausted."""
+    Raises RuntimeError when the pool is exhausted. M5: a malformed
+    entry (missing email/password) is skipped and logged instead of
+    raising -- one bad entry used to block the whole pool even when
+    later entries were usable."""
     try:
         with open(pool_path, encoding="utf-8") as fh:
             pool = json.load(fh)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise RuntimeError(f"pool file unreadable: {exc}") from exc
     if not isinstance(pool, list):
         raise RuntimeError("pool file is not a list")
     for entry in pool:
         if entry.get("google_account"):
             continue
+        if not entry.get("email") or not entry.get("password"):
+            _log.warning(
+                "pop_pool_inbox: skipping malformed pool entry "
+                "(missing email/password): %r", entry)
+            continue
         entry["google_account"] = time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         try:
-            with open(pool_path, "w", encoding="utf-8") as fh:
-                json.dump(pool, fh, indent=1)
-        except OSError:
-            pass
+            _atomic_write_json(pool_path, pool)
+        except OSError as exc:
+            raise RuntimeError(
+                "pool mark not persisted — inbox NOT spent, fix the "
+                f"pool file by hand: {exc}") from exc
         return entry["email"], entry["password"]
     raise RuntimeError(
         "pool exhausted — every cock.li inbox is already a Google "
         "Account primary email; make more by eye (see "
         "~/workspace/cockli-test/REPORT.md)")
+
+
+def mark_pool_inbox(pool_path: str, address: str) -> bool:
+    """Mark one pool inbox spent as a Google Account primary email
+    (set ``google_account`` to the current UTC timestamp) and return
+    True; False when the address is not in the pool or is already
+    marked (file untouched in that case).
+
+    Why this exists (Dec 11 2026, helper 505 gap G10):
+    explicit-address mode (``--existing-email <address>``) looked
+    the password up but never marked the inbox, so a later ``pool``
+    run could pop the same inbox again and spend it twice. Pool
+    mode marks at pop time (pop_pool_inbox); call this only when
+    step 1 actually created the account (stage "created"), never
+    on a failed attempt — a failed attempt leaves the inbox
+    reusable. Unlike pop_pool_inbox, a write failure returns
+    False instead of passing silently, so the caller can log it.
+    """
+    try:
+        with open(pool_path, encoding="utf-8") as fh:
+            pool = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(pool, list):
+        return False
+    for entry in pool:
+        if entry.get("email") != address:
+            continue
+        if entry.get("google_account"):
+            return False
+        entry["google_account"] = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            _atomic_write_json(pool_path, pool)
+        except OSError:
+            return False
+        return True
+    return False
+
+
+def release_pool_inbox(pool_path: str, address: str) -> bool:
+    """Clear the ``google_account`` mark for one inbox and return
+    True; False when the address is not in the pool or carries no
+    mark (file untouched in that case).
+
+    Why this exists (Dec 10 2026 audit, gap 1): ``pop_pool_inbox``
+    marks an inbox spent at POP time, before any Google Account
+    exists. Every run that then hits the phone wall at step 1 burns
+    the inbox in bookkeeping even though no account was created —
+    7 of the 8 pool inboxes carry a mark (musefarmjn2agg@airmail.cc
+    is unmarked, the last fresh inbox — verified Dec 11 04:36 CET,
+    pool.json mtime Dec 10 18:40 UTC), yet the Dec 7 04:42 anchor
+    sign-in proved at least one of those accounts does not exist
+    ("Google does not know this account"). The marks are therefore
+    unreliable: an inbox whose step-1 claim was a false positive
+    (run 84) or which died at the phone wall must be released back
+    into the pool before a clean run, or ``pool`` mode pops nothing.
+    Only call this when the account is PROVEN not to exist (anchor
+    sign-in ``not_found``, or the run never passed the username
+    step); never release an inbox that may hold a real Google
+    Account — one inbox is one Google Account, ever. The Muse-farm
+    ``used`` flag is untouched."""
+    try:
+        with open(pool_path, encoding="utf-8") as fh:
+            pool = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(pool, list):
+        return False
+    for entry in pool:
+        if entry.get("email") != address:
+            continue
+        if not entry.get("google_account"):
+            return False
+        del entry["google_account"]
+        try:
+            _atomic_write_json(pool_path, pool)
+        except OSError:
+            return False
+        return True
+    return False
 
 
 class CockLiCodeReader:
@@ -200,6 +342,16 @@ class CockLiCodeReader:
         self.address = address
         self.password = password
         self.log = log
+        # Per-instance seen set (run 152 §1.3, PEEK risk): the same
+        # reader serves both the step-1 wait and the Gmail-add wait,
+        # and BODY.PEEK[] leaves fetched mail UNSEEN, so a code mail
+        # returned by the first wait would be re-read by the second.
+        # Keys are folder-qualified IMAP UIDs ("INBOX:123", run 464):
+        # UIDs are stable when another client expunges mail, while
+        # sequence numbers shift — the old sequence-number keys
+        # could re-read a stale code (or skip a fresh one) after an
+        # expunge between the two waits.
+        self._seen: set[str] = set()
 
     def _note(self, *args) -> None:
         if self.log is not None:
@@ -217,17 +369,25 @@ class CockLiCodeReader:
         u = _urlparse(proxy_url)
         if not u.hostname:
             raise OSError("no https_proxy set — cannot reach IMAP")
-        auth = "Basic " + base64.b64encode(
-            f"{u.username}:{u.password}".encode()).decode()
+        # D7 (run 522, Dec 11 2026): only send Proxy-Authorization
+        # when the proxy URL carries credentials — a credential-less
+        # https_proxy used to send "Basic None:None", which fails as
+        # a confusing 407 instead of a clear error.
+        auth = None
+        if u.username:
+            auth = "Basic " + base64.b64encode(
+                f"{u.username}:{u.password or ''}".encode()).decode()
 
         class _ProxiedIMAP(imaplib.IMAP4_SSL):
             def open(self, host="", port=993, timeout=None):  # noqa: A002
                 s = socket.create_connection(
                     (u.hostname, u.port or 3128), timeout=timeout or 20)
-                s.sendall(
-                    f"CONNECT {host}:{port} HTTP/1.1\r\n"
-                    f"Host: {host}:{port}\r\n"
-                    f"Proxy-Authorization: {auth}\r\n\r\n".encode())
+                request = (f"CONNECT {host}:{port} HTTP/1.1\r\n"
+                           f"Host: {host}:{port}\r\n")
+                if auth:
+                    request += f"Proxy-Authorization: {auth}\r\n"
+                request += "\r\n"
+                s.sendall(request.encode())
                 resp = b""
                 while b"\r\n\r\n" not in resp:
                     chunk = s.recv(4096)
@@ -248,57 +408,204 @@ class CockLiCodeReader:
 
     def wait_code(self, since_epoch: float = 0.0,
                   timeout: float = 600.0) -> str | None:
-        """Poll INBOX for Google's verification code until timeout.
-        Only mail arriving after since_epoch is considered (pass the
-        time the existing-email form was submitted). Returns the
-        6-digit code or None. Never raises for IMAP blips — logs and
-        retries until the deadline."""
+        """Poll INBOX (then Spam) for Google's verification code until
+        timeout. Only mail arriving after since_epoch is considered
+        (pass the time the existing-email form was submitted). Seen
+        mail is tracked by folder-qualified IMAP UID ("INBOX:123"),
+        so an expunge by another client between the step-1 and
+        step-2 waits cannot shift a seen mail back into view.
+        Returns the 6-digit code, or None on a plain timeout with
+        healthy polling and no mail. Raises CodeReadError when the
+        failure is diagnosable: 'imap_unreachable' (no IMAP
+        connection ever succeeded), 'imap_poll_unstable' (connected
+        at least once but no poll ever completed — the transport died
+        mid-wait), or 'code_unparseable' (a Google verification mail
+        arrived but no 6-digit code could be extracted). Every
+        completed poll is logged (poll number, per-folder unseen /
+        new counts, elapsed time), so a timeout with no code is
+        distinguishable in the log from a wait that never really
+        polled (run 485: the Dec 5 row-25 reader returned None
+        although the code had arrived, and the log could not tell
+        healthy polling from silent transport failure)."""
         deadline = time.time() + timeout
-        seen: set[str] = set()
+        start = time.time()
+        polls = 0
+        poll_errors = 0
+        last_transport_error = ""
+        connected_once = False
+        connect_failures = 0
+        first_connect_error = ""
+        unparseable: list[str] = []   # "subject | date" of each
+                                      # Google-looking mail with no code
         while time.time() < deadline:
             try:
                 imap = self._imap()
             except Exception as exc:  # noqa: BLE001 - retry till deadline
+                if not first_connect_error:
+                    first_connect_error = str(exc)[:120]
+                last_transport_error = str(exc)[:120]
+                connect_failures += 1
                 self._note("cockli IMAP connect error:", str(exc)[:120])
+                if not connected_once and connect_failures >= 3:
+                    # Never connected: each failed _imap() can block
+                    # up to the 25 s connect timeout before the 10 s
+                    # sleep, so this lands after up to ~105 s, not
+                    # ~30 s. A proxy/config fault, not "Google never
+                    # sent a code".
+                    raise CodeReadError(
+                        "imap_unreachable", first_connect_error)
                 time.sleep(10)
                 continue
+            connected_once = True
+            connect_failures = 0
             try:
-                imap.select("INBOX")
-                _typ, data = imap.search(None, "UNSEEN")
-                ids = (data[0].split() if data and data[0] else [])
-                for mid in ids:
-                    key = mid.decode(errors="replace")
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    try:
-                        _t, msg = imap.fetch(mid, "(RFC822)")
-                    except Exception:
-                        continue
-                    raw = msg[0][1] if msg and msg[0] else b""
-                    if not raw or not looks_like_google_verification(raw):
-                        continue
-                    code = extract_google_code(raw)
-                    if code:
-                        self._note("Google verification code received")
+                # UID-based seen tracking (run 464): sequence numbers
+                # shift when another client expunges mail, so the
+                # seen set keys on folder-qualified UIDs, which are
+                # stable for the life of the mailbox. Spam is polled
+                # after INBOX — a code mail filed there used to read
+                # as "no code arrived".
+                poll_summary: list[str] = []
+                for folder in _SEARCH_FOLDERS:
+                    _typ, _d = imap.select(folder)
+                    if _typ != "OK":
+                        continue  # no such folder on this server
+                    _typ, data = imap.uid("SEARCH", None, "UNSEEN")
+                    uids = (data[0].split() if data and data[0] else [])
+                    # New = not already seen: the count that decides
+                    # whether this poll could possibly find a code.
+                    _new = sum(
+                        1 for _u in uids
+                        if (f"{folder}:"
+                            f"{_u.decode(errors='replace')}")
+                        not in self._seen)
+                    poll_summary.append(
+                        f"{folder} unseen={len(uids)} new={_new}")
+                    # Newest first (run 144): after a resubmit the
+                    # inbox holds two code mails and the older one is
+                    # superseded - returning it first submits a dead
+                    # code and the one-shot guard ends the attempt.
+                    for uid in reversed(uids):
+                        key = (f"{folder}:"
+                               f"{uid.decode(errors='replace')}")
+                        if key in self._seen:
+                            continue
+                        self._seen.add(key)
                         try:
-                            imap.close()
+                            _t, msg = imap.uid(
+                                "FETCH", uid, "(BODY.PEEK[])")
+                        except Exception:
+                            continue
+                        raw = msg[0][1] if msg and msg[0] else b""
+                        if not raw or not looks_like_google_verification(raw):
+                            continue
+                        # Parse subject/date once per mail, before the
+                        # stale check, and reuse in both branches below
+                        # (run 152 §1.3 C4 gap fix: the stale-check block
+                        # used to parse only inside `if since_epoch:`).
+                        # Subject/date only - never body text - so no
+                        # code or PII leaks into the log.
+                        _subject = ""
+                        _date = ""
+                        try:
+                            _parsed = email.message_from_bytes(
+                                raw, policy=policy.default)
+                            _subject = _parsed.get("Subject", "") or ""
+                            _date = _parsed.get("Date", "") or ""
                         except Exception:
                             pass
-                        imap.logout()
-                        return code
+                        # since_epoch (run 68 bug fix): it was accepted and
+                        # ignored, so a stale UNSEEN code mail from an
+                        # earlier attempt in the same inbox would be
+                        # submitted first (expired -> rejection, and the
+                        # single-attempt flag then blocks any retry).
+                        # Skip mail dated before the form submit (120 s
+                        # grace for clock skew); fail open if no Date.
+                        if since_epoch:
+                            try:
+                                _dt = email.utils.parsedate_to_datetime(
+                                    _date) if _date else None
+                                if _dt is not None:
+                                    _epoch = _dt.timestamp()
+                                    if _epoch < since_epoch - 120:
+                                        self._note(
+                                            "skipping stale Google code "
+                                            "mail dated",
+                                            _date[:40])
+                                        continue
+                            except Exception:
+                                pass
+                        code = extract_google_code(raw)
+                        if code:
+                            self._note("Google verification code received")
+                            try:
+                                imap.close()
+                            except Exception:
+                                pass
+                            # D1 (Dec 11 audit): a bare logout() here
+                            # discards a FOUND code — a dead socket on
+                            # the flaky egress raises, the outer poll
+                            # handler swallows it, and the code is
+                            # already in _seen so no later poll re-reads
+                            # it. Logout failure must never lose a code.
+                            try:
+                                imap.logout()
+                            except Exception:
+                                pass
+                            return code
+                        # Google-looking mail with no extractable code:
+                        # log loudly and remember it instead of silently
+                        # continuing (run 152 §1.3 C4). The per-instance
+                        # `seen` set prevents duplicate appends within
+                        # and across calls on this reader.
+                        self._note("Google verification mail arrived but "
+                                   "no 6-digit code could be extracted:",
+                                   _subject[:60], _date[:40])
+                        unparseable.append(
+                            f"{_subject[:60]} | {_date[:40]}")
+                # One full pass over both folders with no code found:
+                # log it, so the log proves the wait really polled.
+                polls += 1
+                self._note(
+                    f"cockli IMAP poll {polls}: "
+                    + ", ".join(poll_summary)
+                    + f", no code yet, T+{int(time.time() - start)}s")
                 try:
                     imap.close()
                 except Exception:
                     pass
-                imap.logout()
+                # D1 (Dec 11 audit): same bare-logout hazard as the
+                # code-found branch — a raising logout here only
+                # inflates the poll-error count, but it is the same
+                # one-line wrap, so fix it too.
+                try:
+                    imap.logout()
+                except Exception:
+                    pass
             except Exception as exc:  # noqa: BLE001 - retry till deadline
+                poll_errors += 1
+                last_transport_error = str(exc)[:120]
                 self._note("cockli IMAP poll error:", str(exc)[:120])
                 try:
                     imap.logout()
                 except Exception:
                     pass
             time.sleep(5)
+        if connected_once and polls == 0 and (
+                poll_errors > 0 or connect_failures > 0):
+            # Connected at least once, but no poll ever completed:
+            # the transport died mid-wait. Returning None here would
+            # read as "Google never sent a code" (Dec 5 row-25
+            # candidate 3) — raise so the caller stages it as an
+            # error with the last transport failure attached.
+            raise CodeReadError(
+                "imap_poll_unstable",
+                last_transport_error or first_connect_error)
+        if unparseable:
+            raise CodeReadError(
+                "code_unparseable",
+                f"{len(unparseable)} Google verification mail(s) "
+                f"arrived but yielded no code: {unparseable[-1]}")
         return None
 
 

@@ -102,3 +102,25 @@ def test_is_branded_chrome_rejects_chromium_and_failures(tmp_path):
         tmp_path, 'echo "Chromium 139.0.7258.66"')
     assert is_branded_chrome(fake) is False
     assert is_branded_chrome("/nonexistent/chrome") is False
+
+
+def test_run_probe_driver_failure_is_route_broken(monkeypatch, tmp_path):
+    """M4: a driver-build failure still emits a ROUTE-BROKEN verdict
+    JSON (with driver_error) instead of a bare traceback."""
+    import guard_gates
+    import gmail_farm.browser as browser_mod
+    import probe_dice_branded
+
+    monkeypatch.setattr(guard_gates, "enforce_gates", lambda: None)
+    monkeypatch.setattr(probe_dice_branded, "is_branded_chrome",
+                        lambda path: True)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("chromedriver mismatch")
+
+    monkeypatch.setattr(browser_mod, "create_driver", _boom)
+    verdict = probe_dice_branded.run_probe(
+        headless=True, binary_path="/usr/bin/google-chrome",
+        dump_dir=str(tmp_path))
+    assert verdict["verdict"] == "ROUTE-BROKEN"
+    assert verdict["driver_error"] == "chromedriver mismatch"

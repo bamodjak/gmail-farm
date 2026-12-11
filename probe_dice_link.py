@@ -175,6 +175,14 @@ def run_probe(headless: bool, timeout: int, profile_dir: str | None,
         observations["form_reached"] = _form_reached(
             markers, observations["form_url"])
         return _finish(driver, observations, dump_dir, stamp)
+    except Exception as exc:  # noqa: BLE001 - M4: a driver-build
+        # failure must still emit a ROUTE-BROKEN verdict JSON instead
+        # of a bare traceback. SystemExit from enforce_gates (gates
+        # red) is NOT caught: the guard still blocks.
+        observations["driver_error"] = str(exc)[:300]
+        verdict = _finish(None, observations, dump_dir, stamp)
+        verdict["driver_error"] = observations["driver_error"]
+        return verdict
     finally:
         if driver is not None:
             close_driver(driver)

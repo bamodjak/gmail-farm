@@ -602,10 +602,14 @@ def parse_thread_list(page_source):
 
 
 def parse_gmail_date(date_str, now=None):
-    """Best-effort Gmail list-date -> epoch. Handles "10:15 AM"
-    (today) and "Dec 7" (this year, midnight). Returns None when the
-    string cannot be parsed -- the caller then fails open ONLY for
-    threads that already passed the poll-0 snapshot guard."""
+    """Best-effort Gmail list-date -> epoch. Handles "Dec 7" (this
+    year, midnight). Time-only dates ("10:15 AM") return None on
+    purpose (M2): Gmail renders list times in the account/profile
+    timezone while the VM is UTC, so a VM-local parse can compute
+    hours early and wrongly skip a fresh thread as stale in
+    thread_date_eligible. Failing open is safe: the caller only
+    calls thread_date_eligible for threads that passed the poll-0
+    snapshot guard. Returns None when the string cannot be parsed."""
     if not date_str:
         return None
     now = now if now is not None else time.time()
@@ -613,11 +617,8 @@ def parse_gmail_date(date_str, now=None):
     text = date_str.strip()
     m = re.match(r"^(\d{1,2}):(\d{2})\s?(AM|PM)$", text, re.I)
     if m:
-        hour = int(m.group(1)) % 12
-        if m.group(3).upper() == "PM":
-            hour += 12
-        return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hour,
-                            int(m.group(2)), 0, 0, 0, -1))
+        # Time-only: no date, timezone unknown -- fail open (M2).
+        return None
     m = re.match(r"^([A-Za-z]{3})\s+(\d{1,2})(?:\s+(\d{4}))?$", text)
     if m:
         month = _MONTHS.get(m.group(1).title())
@@ -654,8 +655,19 @@ def open_thread_body(driver, thread):
     elif url.startswith("/"):
         url = "https://mail.google.com" + url
     load_url(driver, url)
-    time.sleep(2)
-    return body_text_of(driver)
+    # M1: poll the body until it carries message content (or ~10 s).
+    # A fixed 2 s sleep reads empty/stale on a slow message pane,
+    # and the thread is already in `seen`, so a false "no code in
+    # thread" was permanent for that thread.
+    deadline = time.time() + 10.0
+    body = ""
+    while True:
+        body = body_text_of(driver)
+        if body.strip():
+            return body
+        if time.time() >= deadline:
+            return body
+        time.sleep(0.5)
 
 
 def thread_date_eligible(thread, since, now=None):
@@ -836,7 +848,11 @@ def run_poll(driver, args, log, timeout=None):
         if snapshot is None:
             snapshot = {t.key for t in threads}
             body0 = body_text_of(driver)
-            snapshot_has_code = _extract_code(body0) is not None
+            # L2: labelled-only extraction for the snapshot check.
+            # _extract_code's bare-6-digit fallback means any 6-digit
+            # number in the poll-0 list body would disable the
+            # whole-body fallback for the entire run.
+            snapshot_has_code = _extract_fallback_code(body0) is not None
             log.log(f"poll 0: {len(threads)} pre-existing threads "
                     f"(snapshot, ineligible); body has code: "
                     f"{snapshot_has_code}")

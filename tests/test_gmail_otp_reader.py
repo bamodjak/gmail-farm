@@ -447,10 +447,10 @@ def test_parse_thread_list_row_with_self_closing_void():
 
 
 def test_parse_gmail_date():
-    assert reader.parse_gmail_date("2:30 PM", now=FIXED_NOW) == (
-        time.mktime((2026, 12, 7, 14, 30, 0, 0, 0, -1)))
-    assert reader.parse_gmail_date("10:15 AM", now=FIXED_NOW) == (
-        time.mktime((2026, 12, 7, 10, 15, 0, 0, 0, -1)))
+    # M2: time-only dates fail open (return None) -- Gmail renders
+    # list times in the account/profile timezone, not VM-local time.
+    assert reader.parse_gmail_date("2:30 PM", now=FIXED_NOW) is None
+    assert reader.parse_gmail_date("10:15 AM", now=FIXED_NOW) is None
     assert reader.parse_gmail_date("Dec 7", now=FIXED_NOW) == (
         time.mktime((2026, 12, 7, 0, 0, 0, 0, 0, -1)))
     assert reader.parse_gmail_date("yesterday", now=FIXED_NOW) is None
@@ -495,6 +495,51 @@ def test_poll0_snapshot_exclusion(monkeypatch, tmp_path, capsys,
     assert code == 0
     out, _ = capsys.readouterr()
     assert out == "222222\n"
+
+
+def test_open_thread_body_polls_until_content(monkeypatch, clock):
+    """M1: a slow message pane reads empty first; the body is polled
+    until content appears instead of returning empty after a fixed
+    2 s sleep (a false 'no code in thread' was permanent: the
+    thread is already in `seen`)."""
+    texts = iter(["", "  ", "Confirmation code 654321"])
+
+    class SlowDriver:
+        def get(self, url):
+            pass
+
+        def find_element(self, by, value):
+            return FakeElement(next(texts))
+
+    monkeypatch.setattr(reader, "load_url", lambda d, u: None)
+    thread = reader.Thread(key="m1", sender="Muse",
+                           subject="Your confirmation code",
+                           snippet="", date_str="2:30 PM",
+                           href="#inbox/m1", matched_via="test")
+    body = reader.open_thread_body(SlowDriver(), thread)
+    assert "654321" in body
+
+
+def test_poll_fallback_runs_with_bare_digits_in_snapshot(
+        monkeypatch, tmp_path, capsys, clock, no_browser):
+    """L2: the poll-0 snapshot check uses the labelled-only
+    extraction -- a bare 6-digit number in the poll-0 list body must
+    NOT disable the whole-body fallback for the entire run."""
+    monkeypatch.setattr(
+        reader, "open_thread_body",
+        lambda *a, **k: (_ for _ in ()).throw(
+            reader.SelectorsNotPinnedError("selectors unpinned")))
+    row = row_html("u1", "Muse", "Your confirmation code",
+                   "code inside", "2:30 PM")
+    poll0 = inbox_html([]).replace(
+        "</body>", "<div>order 123456 shipped</div></body>")
+    poll1 = inbox_html([row]).replace(
+        "</body>", "<div>Confirmation code 333333</div></body>")
+    driver = driver_for([poll0, poll1])
+    code = run_reader(monkeypatch, tmp_path, driver)
+    assert code == 0
+    out, _ = capsys.readouterr()
+    assert out == "333333\n"
 
 
 def test_poll_fallback_when_no_thread_opens(monkeypatch, tmp_path,
